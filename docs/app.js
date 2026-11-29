@@ -1,7 +1,7 @@
 /* Alarmes — appli d'alarmes sur mesure (Chris) */
 'use strict';
 
-const VERSION = '1.24.1';
+const VERSION = '1.25.0';
 const HORIZON_DAYS = 62;      // fenêtre programmée à l'avance côté Android
 const MAX_NATIVE = 450;       // limite prudente (Android plafonne à 500 alarmes par appli)
 
@@ -906,9 +906,10 @@ function renderListBody() {
   items = items.filter(x => listMatches(x.a));
   S.visibleIds = items.map(x => x.a.id);
 
-  const groups = { "Aujourd'hui": [], 'Demain': [], 'Cette semaine': [], 'Plus tard': [], 'Désactivées ou terminées': [] };
+  const groups = { '↻ Récurrentes désactivées': [], "Aujourd'hui": [], 'Demain': [], 'Cette semaine': [], 'Plus tard': [], 'Désactivées ou terminées': [] };
   const t0 = today0();
   for (const x of items) {
+    if (!x.a.enabled && x.a.schedule.type !== 'dates' && nextOcc({ ...x.a, enabled: true })) { groups['↻ Récurrentes désactivées'].push(x); continue; }
     if (!x.n) { groups['Désactivées ou terminées'].push(x); continue; }
     const diff = Math.floor((new Date(x.n).setHours(0, 0, 0, 0) - t0) / 86400000);
     if (diff === 0) groups["Aujourd'hui"].push(x);
@@ -1080,6 +1081,46 @@ async function toTrash(list, why) {
   await DB.set('trash', S.trash);
   logAction(`${why} : ${list.length > 3 ? list.length + ' alarmes dont ' : ''}${list.slice(0, 3).map(descA).join(', ')}`);
 }
+/** Éteindre une alarme récurrente : sauter un jour ou tout désactiver. */
+function openToggleChoice(a) {
+  ED = null; BE = null; DP = null; CF = null; CMD = null;
+  const n = nextOcc(a);
+  $('#sheet').innerHTML = `
+  <div class="sheet-head"><button data-tc="close">✕</button><h3>Éteindre l’alarme</h3><span></span></div>
+  <div class="sheet-body">
+    <div class="card"><b>${esc(titleOf(a))}</b><div class="note" style="margin:0">↻ ${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}</div></div>
+    <p class="note">C’est une alarme qui se répète. Que veux-tu faire ?</p>
+    <div class="btns" style="flex-direction:column;align-items:stretch">
+      <button class="btn primary" data-tc="skip">⏭ Sauter seulement ${esc(relDay(n))} à ${fmtTime(n)}</button>
+      <button class="btn" data-tc="off">⏸ Désactiver tous les jours</button>
+      <button class="btn" data-tc="close">Annuler</button>
+    </div>
+    <p class="note">« Sauter » : elle ne sonnera pas ce jour-là, puis reprendra normalement. « Désactiver » : elle ne sonnera plus du tout tant que tu ne la rallumes pas.</p>
+  </div>`;
+  $('#sheet').onclick = async e => {
+    const b = e.target.closest('[data-tc]'); if (!b) return;
+    const k = b.dataset.tc;
+    $('#sheet').onclick = null; closeSheet();
+    if (k === 'skip') {
+      const day = ymd(n), sc = a.schedule;
+      sc.except = [...new Set([...(sc.except || []), day])];
+      sc.extra = (sc.extra || []).filter(x => x !== day);
+      a.updatedAt = Date.now();
+      await saveAlarms();
+      logAction(`sautée le ${fmtShort(n)} ${descA(a)}`);
+      const nn = nextOcc(a);
+      toast(`Sautée ${relDay(n)} · prochaine ${nn ? relDay(nn) + ' ' + fmtTime(nn) : 'aucune'}`, 4000);
+    } else if (k === 'off') {
+      a.enabled = false; a.updatedAt = Date.now();
+      await saveAlarms();
+      logAction(`DÉSACTIVÉE (interrupteur, tous les jours) ${descA(a)}`);
+      toast('Désactivée tous les jours · visible en haut de la liste', 4000);
+    }
+    refreshView();
+  };
+  showSheet();
+}
+
 function openTrash() {
   ED = null; BE = null; DP = null; CF = null;
   const groups = new Map();
@@ -4180,6 +4221,12 @@ function bindMain() {
     if (tg) {
       e.stopPropagation();
       const a = S.alarms.find(x => x.id === tg.dataset.toggle);
+      if (a && !tg.checked && a.schedule.type !== 'dates' && nextOcc(a)) {
+        // alarme récurrente : demander s'il faut sauter un seul jour ou tout couper
+        tg.checked = true;
+        openToggleChoice(a);
+        return;
+      }
       if (a) {
         a.enabled = tg.checked; await saveAlarms();
         logAction(`${a.enabled ? 'activée' : 'DÉSACTIVÉE'} (interrupteur) ${descA(a)}`);

@@ -1,7 +1,7 @@
 /* Alarmes — appli d'alarmes sur mesure (Chris) */
 'use strict';
 
-const VERSION = '1.24.0';
+const VERSION = '1.24.1';
 const HORIZON_DAYS = 62;      // fenêtre programmée à l'avance côté Android
 const MAX_NATIVE = 450;       // limite prudente (Android plafonne à 500 alarmes par appli)
 
@@ -2218,14 +2218,29 @@ function cmdSummary(q) {
 }
 
 /** Alarmes correspondant aux mots / à l'import. */
+/** Alarmes visées, en ignorant celles que l'action ne changerait pas (réactiver une alarme déjà active…). */
+function cmdAlarmsFor(q) {
+  const l = cmdAlarms(q);
+  if (q.dated) return l;
+  if (q.verb === 'on') return l.filter(a => !a.enabled);
+  if (q.verb === 'off') return l.filter(a => a.enabled && (a.schedule.type !== 'dates' || nextOcc(a)));
+  return l;
+}
+/** Pré-cochage : titre exact (« Lycée ») s'il y en a, sinon tout. */
+function cmdPrecheck(q, list) {
+  const words = (q.words || '').split(' ').filter(x => x.length > 1).join(' ');
+  const clean = a => norm(a.title || '').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (q.verb !== 'del' || !words) return list;
+  const exact = list.filter(a => clean(a) === words);
+  return exact.length ? exact : list;
+}
+
 function cmdAlarms(q) {
   const words = q.words ? q.words.split(' ').filter(x => x.length > 1) : [];
   const pool = S.alarms.filter(a => !q.imported || a.source);
   if (!words.length) return pool;
   const clean = a => norm(a.title || '').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
   // 1. titre exactement égal (« Lycée » ≠ « Partir au lycée »), 2. titre contenant tous les mots, 3. description
-  const exact = pool.filter(a => clean(a) === words.join(' '));
-  if (exact.length) return exact;
   const inTitle = pool.filter(a => words.every(x => clean(a).includes(x)));
   if (inTitle.length) return inTitle;
   return pool.filter(a => { const t = norm(a.description || ''); return words.every(x => t.includes(x)); });
@@ -2269,19 +2284,21 @@ function renderCommand() {
     body = `<div class="card note">Mettre <b>toutes les alarmes</b> en pause jusqu’au <b>${fmtShort(until)}</b> inclus. Elles reprendront ensuite toutes seules.</div>
       <div class="btns"><button class="btn primary" data-cmd="apply">⏸ Mettre en pause</button></div>`;
   } else if (q) {
-    const list = cmdAlarms(q);
+    const list = cmdAlarmsFor(q);
     const whole = (q.verb === 'off' || q.verb === 'on' || q.verb === 'del' || q.verb === 'later' || q.verb === 'earlier') && !q.dated;
     c.whole = whole;
-    if (!list.length) body = `<div class="card note">Aucune alarme ne correspond à « ${esc(q.words || '…')} ». Essaie un autre mot du titre.</div>`;
+    if (!list.length) body = `<div class="card note">${q.verb === 'on' ? 'Aucune alarme désactivée' : q.verb === 'off' ? 'Aucune alarme active' : 'Aucune alarme'} ne correspond à « ${esc(q.words || '…')} ». Essaie un autre mot du titre.</div>`;
     else if (whole) {
-      c.list = list; c.pick = c.pick || new Set(list.map(a => a.id));
-      body = `<p class="note" style="margin-top:0"><b>${list.length}</b> alarme${list.length > 1 ? 's' : ''} trouvée${list.length > 1 ? 's' : ''} (${q.verb === 'del' ? 'toutes leurs dates' : 'en entier'}). Décoche celles à garder :</p>
-        <div class="cmdlist">${list.slice(0, 300).map(a => `<button class="cmditem ${c.pick.has(a.id) ? 'on' : ''}" data-cmda="${a.id}"><i>${c.pick.has(a.id) ? '✓' : ''}</i><span><b>${esc(titleOf(a))}</b><small>${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}${a.enabled ? '' : ' · désactivée'}</small></span></button>`).join('')}</div>`;
+      c.list = list; c.pick = c.pick || new Set(cmdPrecheck(q, list).map(a => a.id));
+      list.sort((x, y) => (y.schedule.type !== 'dates') - (x.schedule.type !== 'dates') || (c.pick.has(y.id) - c.pick.has(x.id)));
+      body = `<p class="note" style="margin-top:0"><b>${list.length}</b> alarme${list.length > 1 ? 's' : ''} trouvée${list.length > 1 ? 's' : ''} (${q.verb === 'del' ? 'toutes leurs dates' : 'en entier'}). <b>Vérifie les cases</b> avant de valider :</p>
+        <div class="cmdlist">${list.slice(0, 300).map(a => `<button class="cmditem ${c.pick.has(a.id) ? 'on' : ''}" data-cmda="${a.id}"><i>${c.pick.has(a.id) ? '✓' : ''}</i><span><b>${a.schedule.type !== 'dates' ? '↻ ' : ''}${esc(titleOf(a))}</b><small>${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}${a.enabled ? '' : ' · désactivée'}${a.schedule.type === 'dates' && !nextOcc({ ...a, enabled: true }) ? ' · passée' : ''}</small></span></button>`).join('')}</div>`;
       if (q.verb === 'later' || q.verb === 'earlier') body += q.shift ? '' : '<p class="note">Précise la durée, ex. « décale Dossiers casier de 15 min ».</p>';
       body += `<div class="btns"><button class="btn ${q.verb === 'del' ? 'danger' : 'primary'}" data-cmd="apply" ${c.pick.size && (q.shift || !/later|earlier/.test(q.verb)) ? '' : 'disabled'}>${CMD_LABEL[q.verb]} ${c.pick.size} alarme${c.pick.size > 1 ? 's' : ''}</button></div>`;
     } else {
       const hits = cmdHits(q, list);
-      c.hits = hits; c.pick = c.pick || new Set(hits.map((_, i) => i));
+      const pre = new Set(cmdPrecheck(q, list).map(a => a.id));
+      c.hits = hits; c.pick = c.pick || new Set(hits.map((h, i) => pre.has(h.a.id) ? i : -1).filter(i => i >= 0));
       if (!hits.length) body = `<div class="card note">${list.length} alarme(s) « ${esc(q.words || 'toutes')} » trouvée(s), mais aucune sonnerie dans cette période.</div>`;
       else {
         const nA = new Set(hits.map(h => h.a.id)).size;

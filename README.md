@@ -10,4 +10,9 @@ Appli Android d'alarmes sur mesure : dates choisies sur un calendrier, répétit
 Ouvrir la page **Releases** du dépôt sur le téléphone, télécharger le dernier `Alarmes-….apk`, l'ouvrir et autoriser l'installation.
 
 ## Mettre à jour
-Modifier `docs/`, incrémenter `VERSION` dans `docs/app.js`, pousser : l'APK suivant s'installe par-dessus (même clé de signature, stockée dans les secrets GitHub du dépôt).
+- **Interface** (`docs/`) : incrémenter `VERSION` dans `docs/app.js` et `docs/version.json`, pousser. L'appli télécharge le paquet `web-v…` et s'actualise sans réinstaller.
+- **Partie Android** (`android/`) : un nouvel APK est publié dans Releases. Exporter une sauvegarde, puis l'installer par-dessus (même clé de signature, dans les secrets GitHub).
+
+## Essais
+- `python3 tests/test_alarmes.py` : interface, avec un module Android simulé (Playwright, openpyxl).
+- Branche `essai/…` : essais sur émulateur Android, redémarrage verrouillé compris.

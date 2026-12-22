@@ -3,6 +3,23 @@
 set -x
 P=io.github.chrissorbadere.alarmes
 O=/tmp/essais; mkdir -p $O
+# Mise à jour réelle : version publiée 1.25, une alarme créée à la main, puis nouvel APK signé par-dessus
+if [ -f /tmp/ancien.apk ] && [ -f /tmp/nouveau.apk ]; then
+  adb root; sleep 4; adb wait-for-device
+  adb shell settings put global auto_time 0; adb shell date 122206002026
+  adb install /tmp/ancien.apk; adb shell pm grant $P android.permission.POST_NOTIFICATIONS
+  adb shell am start -n $P/.MainActivity; sleep 15
+  adb shell input tap 949 1945; sleep 3; adb exec-out screencap -p > $O/v1-editeur.png
+  adb shell input tap 930 190; sleep 3; adb exec-out screencap -p > $O/v1-liste.png
+  adb shell dumpsys alarm | grep -E "RTC_WAKEUP.*$P" | sort -u > $O/maj.txt
+  adb install -r /tmp/nouveau.apk 2>&1 | tee -a $O/maj.txt; sleep 6
+  echo "== après mise à jour, appli pas encore ouverte" >> $O/maj.txt
+  adb shell dumpsys alarm | grep -E "RTC_WAKEUP.*$P" | sort -u >> $O/maj.txt
+  adb shell am start -n $P/.MainActivity; sleep 15; adb exec-out screencap -p > $O/v2-liste.png
+  adb shell input tap 949 1945; sleep 3; adb exec-out screencap -p > $O/v2-editeur.png
+  adb shell dumpsys alarm | grep -E "RTC_WAKEUP.*$P" | sort -u >> $O/maj.txt
+  adb uninstall $P; adb shell settings put global auto_time 1
+fi
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell settings put global stay_on_while_plugged_in 3

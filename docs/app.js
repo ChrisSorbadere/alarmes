@@ -864,7 +864,7 @@ function openPause(draft) {
   <div class="sheet-body">
     <p class="note" style="margin-top:0">Vacances, maladie, grève : les alarmes choisies ne sonnent pas jusqu’à la date indiquée, puis reprennent toutes seules. Rien n’est supprimé.</p>
     <label class="f">Jusqu’au (inclus)</label>
-    <input type="date" id="pzUntil" value="${st.until}" min="${ymd(today0())}">
+    <input type="date" id="pzUntil" aria-label="Jusqu’au" value="${st.until}" min="${ymd(today0())}">
     <div class="chips" style="margin-top:8px">
       <button class="chip" data-pzd="0">Aujourd’hui seulement</button>
       <button class="chip" data-pzd="1">Jusqu’à demain</button>
@@ -1494,7 +1494,7 @@ function renderBulk() {
       <b>Sonnerie</b>
       <label class="f">Son</label>
       ${seg('snd', b.soundMode, [['keep', 'Ne pas changer'], ['default', 'Par défaut'], ['set', 'Choisir']])}
-      ${b.soundMode === 'set' ? `<div class="attach" style="margin-top:8px"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(b.sound ? b.sound.name : 'Aucun son choisi')}</b></div>${isNative && b.sound ? '<button class="btn small" data-be="preview"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>' : ''}</div>
+      ${b.soundMode === 'set' ? `<div class="attach" style="margin-top:8px"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(b.sound ? b.sound.name : 'Aucun son choisi')}</b></div>${isNative && b.sound ? '<button class="btn small" data-be="preview" aria-label="Écouter le son"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>' : ''}</div>
         ${isNative ? `<div class="btns" style="margin-top:0"><button class="btn small" data-be="sysSound">Sons du téléphone</button><button class="btn small" data-be="fileSound">Fichier audio</button></div>` : '<p class="note">Choix du son : dans l’appli Android.</p>'}` : ''}
       <div class="row">
         <div><label class="f">Durée</label>
@@ -2830,7 +2830,7 @@ function editorRingHTML(a) {
   return `<div class="card" style="margin-top:14px">
       <b>Sonnerie</b>
       <div class="attach" style="margin-top:8px"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(soundName(r.sound || d.sound))}</b><small>${own ? 'son propre à cette alarme' : 'son par défaut (Réglages)'}</small></div>
-        ${isNative ? `<button class="btn small" data-ed="preview"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>` : ''}</div>
+        ${isNative ? `<button class="btn small" data-ed="preview" aria-label="Écouter le son"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>` : ''}</div>
       ${isNative ? `<div class="btns" style="margin-top:0">
         <button class="btn small" data-ed="sysSound">Sons du téléphone</button>
         <button class="btn small" data-ed="fileSound">Fichier audio</button>
@@ -3424,7 +3424,7 @@ function openDetail(id) {
       <div class="lvl">${esc(levelOf(a) && !a.customColor ? levelOf(a).label : 'Alarme')}${a.mode === 'notif' ? ' · rappel discret' : ''}</div>
       <h3>${esc(a.title || 'Alarme')}</h3>
       <div class="when">${isRel(a) ? esc(relLabel(a.schedule.rel)) : a.time} · ${esc(scheduleSummary(a))}</div>
-      ${a.mode !== 'notif' ? `<div class="when" style="font-size:13px;opacity:.85;margin-top:4px"><svg class="i" aria-hidden="true"><use href="#i-music"/></svg>${esc(ringSummary(a))}</div>` : ''}
+      ${a.mode !== 'notif' ? `<div class="when" style="font-size:13.5px;margin-top:4px"><svg class="i" aria-hidden="true"><use href="#i-music"/></svg>${esc(ringSummary(a))}</div>` : ''}
     </div>
     <label class="f">Description</label>
     <div class="card desc">${esc(a.description || '(pas de description)')}</div>
@@ -4140,7 +4140,7 @@ async function renderSettings(v) {
     <h2>Sonnerie par défaut</h2>
     <div class="card">
       <div class="attach"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(soundName(S.settings.sound))}</b><small>utilisé par toutes les alarmes sans son propre</small></div>
-        ${isNative ? '<button class="btn small" data-set="preview"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>' : ''}</div>
+        ${isNative ? '<button class="btn small" data-set="preview" aria-label="Écouter le son"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>' : ''}</div>
       ${isNative ? `<div class="btns" style="margin-top:0">
         <button class="btn small" data-set="sysSound">Sons du téléphone</button>
         <button class="btn small" data-set="fileSound">Fichier audio</button>

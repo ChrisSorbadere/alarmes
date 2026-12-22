@@ -29,7 +29,7 @@ html, body { margin: 0; background: var(--bg); color: var(--ink); }
 body.lock { overflow: hidden; }
 body {
   font: 16px/1.4 Archivo, system-ui, Roboto, sans-serif;
-  padding-top: calc(var(--sat) + 56px);
+  padding-top: calc(var(--sat) + 60px);
   padding-bottom: calc(var(--sab) + 72px);
   min-height: 100vh;
 }
@@ -406,13 +406,13 @@ body.selmode { padding-bottom: calc(var(--sab) + 170px); }
 /* ---------- Tailles de toucher : 44 px partout ---------- */
 .btn, .btn.small, .chip, .sheet-head button, .sheet-head .save, .linkbtn, .attach a, .seg button, .cal-head button, .wd button, .toast-btn, .health, .levels button, input, select { min-height: 44px; }
 .btns .linkbtn, .attach a { display: inline-flex; align-items: center; justify-content: center; }
-.sheet-head button { min-width: 44px; }
+.sheet-head button, .btn { min-width: 44px; }
 .btn.ib { min-width: 44px; padding: 0 10px; border: 1px solid var(--line); background: var(--card); }
 .btn.line { border: 1px solid var(--line); background: transparent; }
 .cal-head button { min-width: 44px; }
 .selbtns .btn { min-height: 48px; }
 .switch { height: 44px; width: 52px; display: block; cursor: pointer; }
-.switch span { inset: 8px 2px; background: var(--muted); }
+.switch span { inset: 8px 2px; background: var(--muted); border-radius: 99px; }
 .switch input:checked + span { background: var(--ok); }
 .photos .x, .photos .star { width: 34px; height: 34px; line-height: 34px; }
 .photos .x { top: 0; right: 0; } .photos .star { top: auto; bottom: 0; left: 0; }
@@ -424,9 +424,10 @@ body.selmode { padding-bottom: calc(var(--sab) + 170px); }
 
 /* ---------- Écran principal ---------- */
 .topbar { border-bottom: 0; }
-.topbar h1 { font-weight: 800; font-size: 27px; }
+.topbar h1 { font-weight: 800; font-size: 27px; line-height: 1.1; }
 .tabs button { color: var(--muted); min-height: 60px; min-width: 0; }
-.tabs button.active { font-weight: 800; }
+.tabs button { font-size: 11.5px; }
+.tabs button.active { font-weight: 600; }
 .fab { background: var(--go); color: var(--go-ink); border-radius: 50%; }
 main { padding-top: 4px; padding-bottom: 84px; }
 .today { margin-bottom: 10px; }
@@ -443,7 +444,7 @@ main { padding-top: 4px; padding-bottom: 84px; }
 .dial .hd { stroke: var(--ink); stroke-width: 4; stroke-linecap: round; }
 .dial .hc { fill: var(--ink); }
 .tfoot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.health { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; border: 0; background: none; color: var(--muted); font-size: 14px; text-align: left; padding: 4px 0; }
+.health { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; border: 0; background: none; color: var(--muted); font-size: 14px; font-weight: 400; text-align: left; padding: 4px 0; }
 .health i { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--ok); }
 .health.warn, .health.bad { color: var(--ink); font-weight: 600; }
 .health.warn i { background: var(--c-important); } .health.bad i { background: var(--c-urgent); }
@@ -472,3 +473,5 @@ body:has(.majbar) .fab { bottom: calc(var(--sab) + 134px); }
 .toast { background: var(--ink); color: var(--bg); width: max-content; }
 .toast-btn { background: var(--bg); color: var(--ink); }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+a.linkbtn { border: 1px solid var(--line); padding: 0 12px; color: var(--ink); }
+input[type=search] { padding-left: 40px; background: var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23858580' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='6.5'/%3E%3Cpath d='m16 16 4.5 4.5'/%3E%3C/svg%3E") no-repeat 12px 50% / 19px; }

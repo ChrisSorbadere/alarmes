@@ -1,0 +1,60 @@
+12-22 06:33:55.155  7291  7291 D Capacitor: App started
+12-22 06:33:55.180  7291  7291 D Capacitor/AppPlugin: Firing change: true
+12-22 06:33:55.187  7291  7291 V Capacitor/AppPlugin: Notifying listeners for event appStateChange
+12-22 06:33:55.187  7291  7291 D Capacitor/AppPlugin: No listeners found for event appStateChange
+12-22 06:33:55.188  7291  7291 D Capacitor: App resumed
+12-22 06:33:55.294  7291  7340 D Capacitor: Handling local request: https://localhost/
+12-22 06:33:57.404  7291  7353 D Capacitor: Handling local request: https://localhost/style.css
+12-22 06:33:57.426  7291  7337 D Capacitor: Handling local request: https://localhost/lib/capacitor.js
+12-22 06:33:57.438  7291  7340 D Capacitor: Handling local request: https://localhost/lib/xlsx.full.min.js
+12-22 06:33:57.608  7291  7339 D Capacitor: Handling local request: https://localhost/app.js
+12-22 06:33:57.935  7291  7291 E Capacitor/Console: File:  - Line 6 - Msg: Error injecting safe area CSS: TypeError: Cannot read properties of null (reading 'style')
+12-22 06:33:57.982  7291  7291 E Capacitor/Console: File:  - Line 6 - Msg: Error injecting safe area CSS: TypeError: Cannot read properties of null (reading 'style')
+12-22 06:33:57.982  7291  7291 E Capacitor/Console: File:  - Line 6 - Msg: Error injecting safe area CSS: TypeError: Cannot read properties of null (reading 'style')
+12-22 06:33:58.577  7291  7353 D Capacitor: Handling local request: https://localhost/fonts/archivo-800.woff2
+12-22 06:33:58.583  7291  7353 D Capacitor: Handling local request: https://localhost/fonts/archivo-400.woff2
+12-22 06:33:58.591  7291  7353 D Capacitor: Handling local request: https://localhost/fonts/archivo-600.woff2
+12-22 06:34:00.874  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:00.882  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103458, pluginId: LiveUpdate, methodName: ready
+12-22 06:34:00.883  7291  7291 V Capacitor: callback: 81103458, pluginId: LiveUpdate, methodName: ready, methodData: {}
+12-22 06:34:00.884  7291  7367 D LiveUpdate: App is ready.
+12-22 06:34:00.890  7291  7353 D Capacitor: Handling local request: https://localhost/favicon.ico
+12-22 06:34:00.956  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"currentBundleId":null,"previousBundleId":null,"rollback":false}
+12-22 06:34:01.044  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:01.045  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103459, pluginId: AlarmNative, methodName: diag
+12-22 06:34:01.045  7291  7291 V Capacitor: callback: 81103459, pluginId: AlarmNative, methodName: diag, methodData: {}
+12-22 06:34:01.149  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"log":"[{\"t\":1797921178258,\"m\":\"Reçue : « Demain : évaluation Rome, 6A » prévue mar. 22\\/12 06:32\"},{\"t\":1797921179458,\"m\":\"Sonnerie lancée\"},{\"t\":1797921179532,\"m\":\"Reçue : « Demain : évaluation Islam, 5B » prévue mar. 22\\/12 06:32\"},{\"t\":1797921179560,\"m\":\"Une autre alarme sonne déjà : les deux s'affichent ensemble\"},{\"t\":1797921181275,\"m\":\"Écran d'alarme affiché\"},{\"t\":1797921200785,\"m\":\"Arrêtées (2)\"},{\"t\":1797921208293,\"m\":\"Reportée (depuis la notification)\"},{\"t\":1797921208783,\"m\":\"Report annulé : l'alarme a été supprimée ou désactivée\"},{\"t\":1797921216942,\"m\":\"Reçue : « Rendre les copies de 5B » prévue mar. 22\\/12 06:33\"},{\"t\":1797921217416,\"m\":\"Sonnerie lancée\"},{\"t\":1797921218826,\"m\":\"Écran d'alarme affiché\"},{\"t\":1797921221535,\"m\":\"Reportée de 5 min\"},{\"t\":1797921221772,\"m\":\"Report annulé : l'alarme a été supprimée ou désactivée\"},{\"t\":1797921232235,\"m\":\"Reçue : « Longue série » prévue mar. 22\\/12 06:33\"},{\"t\":1797921235029,\"m\":\"ARRÊT FORCÉ mar. 22\\/12 06:33 : fermée par l'utilisateur ou le système (balayage, « Tout fermer », arrêt forcé) [stop io.github.chrissorbadere.alarmes due to finished inst] → Android efface alors toutes les alarmes\"}]","fired":"{\"11\":1797921178177,\"12\":1797921179531,\"21\":1797921216906,\"1000\":1797921232227}","since":1797921178177,"stored":899,"nextAt":1798011227148,"nextOurs":true,"state":"Android 13 · Google sdk_gphone64_x86_64 · heure exacte oui · batterie non optimisée NON · arrière-plan autorisé · classement actif (10)","bgRestricted":false}
+12-22 06:34:01.151  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:01.151  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103460, pluginId: AlarmNative, methodName: addLog
+12-22 06:34:01.151  7291  7291 V Capacitor: callback: 81103460, pluginId: AlarmNative, methodName: addLog, methodData: {"msg":"Appli ouverte"}
+12-22 06:34:01.157  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: undefined
+12-22 06:34:01.158  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:01.158  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103461, pluginId: AlarmNative, methodName: prunePhotos
+12-22 06:34:01.158  7291  7291 V Capacitor: callback: 81103461, pluginId: AlarmNative, methodName: prunePhotos, methodData: {"keep":[]}
+12-22 06:34:01.165  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"removed":0}
+12-22 06:34:01.166  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:01.166  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103462, pluginId: AlarmNative, methodName: setPlan
+12-22 06:34:01.167  7291  7291 V Capacitor: callback: 81103462, pluginId: AlarmNative, methodName: setPlan, methodData: {"defs":{},"occ":[],"alive":[],"snoozeMin":10}
+12-22 06:34:02.292  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"scheduled":0,"failed":0}
+12-22 06:34:02.292  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:02.293  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103463, pluginId: AlarmNative, methodName: status
+12-22 06:34:02.293  7291  7291 V Capacitor: callback: 81103463, pluginId: AlarmNative, methodName: status, methodData: {}
+12-22 06:34:02.301  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"sdk":33,"exact":true,"fullScreen":true,"notifications":true,"batteryFree":false,"scheduled":0,"overlay":true,"bgFree":true}
+12-22 06:34:02.301  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:02.302  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103464, pluginId: AlarmNative, methodName: keepAlive
+12-22 06:34:02.302  7291  7291 V Capacitor: callback: 81103464, pluginId: AlarmNative, methodName: keepAlive, methodData: {"on":true}
+12-22 06:34:02.337  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"on":true}
+12-22 06:34:02.337  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:02.338  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103465, pluginId: AlarmNative, methodName: getLaunchAlarm
+12-22 06:34:02.338  7291  7291 V Capacitor: callback: 81103465, pluginId: AlarmNative, methodName: getLaunchAlarm, methodData: {}
+12-22 06:34:02.339  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {}
+12-22 06:34:02.340  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:02.340  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103466, pluginId: AlarmNative, methodName: addListener
+12-22 06:34:02.340  7291  7291 V Capacitor: callback: 81103466, pluginId: AlarmNative, methodName: addListener, methodData: {"eventName":"openAlarm"}
+12-22 06:34:02.341  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:02.341  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103467, pluginId: App, methodName: addListener
+12-22 06:34:02.341  7291  7291 V Capacitor: callback: 81103467, pluginId: App, methodName: addListener, methodData: {"eventName":"backButton"}
+12-22 06:34:06.296  7291  7291 I Capacitor/Console: File:  - Line 349 - Msg: [object Object]
+12-22 06:34:06.296  7291  7291 V Capacitor/Plugin: To native (Capacitor plugin): callbackId: 81103468, pluginId: AlarmNative, methodName: appInfo
+12-22 06:34:06.297  7291  7291 V Capacitor: callback: 81103468, pluginId: AlarmNative, methodName: appInfo, methodData: {}
+12-22 06:34:06.306  7291  7291 I Capacitor/Console: File:  - Line 333 - Msg: {"versionCode":1,"versionName":"1.0.0","canInstall":false}

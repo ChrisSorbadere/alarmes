@@ -1,0 +1,40 @@
+
+io.github.chrissorbadere.alarmes.AlarmesTest:.
+
+Time: 45.296
+
+OK (1 test)
+
+
+
+io.github.chrissorbadere.alarmes.AlarmesTest:.
+
+Time: 11.975
+
+OK (1 test)
+
+
+
+io.github.chrissorbadere.alarmes.AlarmesTest:.
+
+Time: 0.204
+
+OK (1 test)
+
+
+
+io.github.chrissorbadere.alarmes.AlarmesTest:.
+
+Time: 5.41
+
+OK (1 test)
+
+
+
+io.github.chrissorbadere.alarmes.AlarmesTest:.
+
+Time: 1.794
+
+OK (1 test)
+
+

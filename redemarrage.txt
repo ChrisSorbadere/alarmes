@@ -1,0 +1,16 @@
+== état utilisateur
+    User #0: state=RUNNING_LOCKED
+== alarmes du paquet
+    RTC_WAKEUP #11: Alarm{339073 type 0 origWhen 1797924850864 whenElapsed 3592392 io.github.chrissorbadere.alarmes}
+    RTC_WAKEUP #5: Alarm{c0b387e type 0 origWhen 1797921550845 whenElapsed 292373 io.github.chrissorbadere.alarmes}
+== service
+  * ServiceRecord{fdf3987 u0 io.github.chrissorbadere.alarmes/.KeepAliveService}
+    isForeground=true foregroundId=1777777777 foregroundNoti=Notification(channel=garde shortcut=null contentView=null vibrate=null sound=null defaults=0x0 flags=0x62 color=0x00000000 category=service groupKey=silent vis=PRIVATE)
+  * ServiceRecord{a238ea2 u0 io.github.chrissorbadere.alarmes/.AlarmService}
+    isForeground=true foregroundId=41 foregroundNoti=Notification(channel=alarmes_sonnerie_v2 shortcut=null contentView=null vibrate=null sound=null defaults=0x0 flags=0xe2 color=0xffd6311c category=alarm groupKey=silent actions=3 vis=PUBLIC)
+    User #0: state=RUNNING_LOCKED
+--------- beginning of main
+12-22 06:34:50.073  1471  1471 I Alarmes : Téléphone redémarré, encore verrouillé : 2 alarme(s) reprogrammée(s)
+12-22 06:39:10.857  1471  1471 I Alarmes : Reçue : « Après redémarrage » prévue mar. 22/12 06:39
+12-22 06:39:11.087  1471  1471 I Alarmes : Sonnerie lancée
+12-22 06:39:11.755  1471  1471 I Alarmes : Écran d'alarme affiché

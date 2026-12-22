@@ -1,0 +1,6 @@
+    RTC_WAKEUP #16: Alarm{22a06db type 0 origWhen 1797924600000 whenElapsed 5453340 io.github.chrissorbadere.alarmes}
+Performing Streamed Install
+Success
+== après mise à jour, appli pas encore ouverte
+    RTC_WAKEUP #16: Alarm{f78b01b type 0 origWhen 1797924600000 whenElapsed 5453341 io.github.chrissorbadere.alarmes}
+    RTC_WAKEUP #21: Alarm{c948826 type 0 origWhen 1797924600000 whenElapsed 5453341 io.github.chrissorbadere.alarmes}

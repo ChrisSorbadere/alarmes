@@ -2,5 +2,13 @@
   "appId": "io.github.chrissorbadere.alarmes",
   "appName": "Alarmes",
   "webDir": "docs",
-  "android": { "allowMixedContent": false }
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "LiveUpdate": {
+      "readyTimeout": 10000,
+      "autoDeleteBundles": true
+    }
+  }
 }

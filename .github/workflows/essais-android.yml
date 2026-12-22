@@ -1,0 +1,45 @@
+name: Essais Android (émulateur)
+
+on:
+  push:
+    branches: ['essai/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  essais:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: npm ci && npx cap sync android
+      - name: Compiler
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          if ! ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest 2>&1 | tee build.log; then
+            grep -E -A2 "error:|What went wrong|Exception" build.log | grep -v "^> Task" | head -60 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+      - name: Accélération matérielle
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Essais
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          script: bash tests/android.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: essais, path: /tmp/essais }

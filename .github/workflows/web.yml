@@ -1,0 +1,40 @@
+name: Publier la mise à jour web (sans réinstaller l'APK)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  paquet:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version
+        run: |
+          V=$(node -p "require('./docs/version.json').version")
+          echo "V=$V" >> $GITHUB_ENV
+          if gh release view "web-v$V" >/dev/null 2>&1; then echo "EXISTE=1" >> $GITHUB_ENV; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Paquet web (index.html à la racine du zip)
+        if: env.EXISTE != '1'
+        run: cd docs && zip -qr ../alarmes-web-${V}.zip .
+
+      - name: Publier
+        if: env.EXISTE != '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: web-v${{ env.V }}
+          name: Alarmes ${{ env.V }} — mise à jour web
+          body: Paquet téléchargé automatiquement par l'appli (bouton « Rechercher une mise à jour »). Rien à installer à la main.
+          files: alarmes-web-*.zip
+          prerelease: true
+          make_latest: false

@@ -1,13 +1,17 @@
 /* Alarmes — appli d'alarmes sur mesure (Chris) */
 'use strict';
 
-const VERSION = '1.25.0';
-const HORIZON_DAYS = 62;      // fenêtre programmée à l'avance côté Android
-const MAX_NATIVE = 450;       // limite prudente (Android plafonne à 500 alarmes par appli)
+const VERSION = '2.0.0';
+const HORIZON_DAYS = 400;     // programme complet envoyé au module Android, qui avance seul dedans
+const MAX_OCC = 6000;         // garde-fou sur la taille du programme
 
 /* ---------- Natif (Capacitor) ---------- */
 const isNative = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
 const Native = isNative ? window.Capacitor.registerPlugin('AlarmNative') : null;
+const AppPlugin = isNative ? window.Capacitor.registerPlugin('App') : null;
+const LiveUpdate = isNative ? window.Capacitor.registerPlugin('LiveUpdate') : null;
+// l'appli démarre : sans ce signal, la version précédente serait rétablie
+if (LiveUpdate) try { LiveUpdate.ready().catch(() => {}); } catch (e) { /* ignore */ }
 
 /* ---------- Petits utilitaires ---------- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -29,7 +33,7 @@ const JOURS_COURTS = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];   // ordre lundi → d
 const WD_ORDER = [1, 2, 3, 4, 5, 6, 0];
 const MOIS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
 const fmtDate = d => `${JOURS[d.getDay()]} ${d.getDate()} ${MOIS[d.getMonth()]}`;
-const fmtShort = d => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+const fmtShort = d => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}${d.getFullYear() !== new Date().getFullYear() ? '/' + d.getFullYear() : ''}`;
 const fmtTime = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const capital = s => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -61,13 +65,29 @@ function toastAction(msg, label, fn, ms = 5000) {
 
 /* ---------- Niveaux d'urgence ---------- */
 const LEVELS = [
-  { id: 'info', label: 'Info', color: '#0284c7' },
-  { id: 'normal', label: 'Normal', color: '#16a34a' },
-  { id: 'important', label: 'Important', color: '#ea580c' },
-  { id: 'urgent', label: 'Urgent', color: '#dc2626' },
+  { id: 'info', label: 'Info', color: '#1f62a8' },
+  { id: 'normal', label: 'Normal', color: '#1c7a46' },
+  { id: 'important', label: 'Important', color: '#b35c00' },
+  { id: 'urgent', label: 'Urgent', color: '#d6311c' },
 ];
 const levelOf = a => LEVELS.find(l => l.id === a.level) || null;
 const colorOf = a => a.color || (levelOf(a) || LEVELS[1]).color;
+/* Couleurs à l'écran : variables pour les niveaux (clair/sombre), couleur perso ajustée jusqu'à être lisible. */
+const isDark = () => matchMedia('(prefers-color-scheme: dark)').matches;
+function lum(hex) { const c = [1, 3, 5].map(i => parseInt(hex.substr(i, 2), 16) / 255).map(x => x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
+function readable(hex) {
+  if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return 'var(--c-normal)';
+  const dark = isDark(), bg = dark ? 0.0145 : 0.92, to = dark ? 255 : 0;
+  for (let i = 0; i < 24; i++) {
+    const l = lum(hex), k = (Math.max(l, bg) + 0.05) / (Math.min(l, bg) + 0.05);
+    if (k >= 4.6) break;
+    hex = '#' + [1, 3, 5].map(j => { const v = parseInt(hex.substr(j, 2), 16); return Math.round(v + (to - v) * 0.1).toString(16).padStart(2, '0'); }).join('');
+  }
+  return hex;
+}
+const cssLevel = id => `var(--c-${LEVELS.some(l => l.id === id) ? id : 'normal'})`;
+const cssColor = a => a.color && (a.customColor || !levelOf(a)) ? readable(a.color) : cssLevel(levelOf(a) ? a.level : 'normal');
+const ic = n => `<svg class="i" aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const levelLabel = a => (levelOf(a) && !a.customColor) ? levelOf(a).label : (levelOf(a) ? levelOf(a).label : '');
 
 /* ---------- Stockage (IndexedDB) ---------- */
@@ -88,6 +108,15 @@ const DB = {
       const q = db.transaction('kv').objectStore('kv').get(k);
       q.onsuccess = () => res(q.result === undefined ? def : q.result);
       q.onerror = () => res(def);
+    });
+  },
+  /** Comme get, mais une lecture ratée est une erreur : ne jamais la prendre pour « aucune alarme ». */
+  async must(k, def) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const q = db.transaction('kv').objectStore('kv').get(k);
+      q.onsuccess = () => res(q.result === undefined ? def : q.result);
+      q.onerror = () => rej(q.error || new Error('lecture impossible'));
     });
   },
   async set(k, v) {
@@ -117,8 +146,14 @@ const S = {
   fired: {},
 };
 
+/* Nombre d'alarmes au dernier enregistrement, gardé à part : permet de voir que la base a été perdue. */
+const COUNT_KEY = 'alarmes.nombre';
+function countKept() { try { return Number(localStorage.getItem(COUNT_KEY)) || 0; } catch (e) { return 0; } }
+function keepCount(n) { try { localStorage.setItem(COUNT_KEY, String(n)); } catch (e) { /* ignore */ } }
+
 async function loadAll() {
-  S.alarms = await DB.get('alarms', []);
+  S.alarms = await DB.must('alarms', []);
+  if (!Array.isArray(S.alarms) || (!S.alarms.length && countKept() > 0)) throw new Error(`${countKept()} alarme(s) attendue(s), aucune trouvée`);
   S.settings = Object.assign(S.settings, await DB.get('settings', {}));
   S.fired = await DB.get('fired', {});
   S.timers = await DB.get('timers', []);
@@ -126,7 +161,7 @@ async function loadAll() {
   S.skip = await DB.get('importSkip', {});
   S.trash = await DB.get('trash', []);
   S.trash = S.trash.filter(t => Date.now() - t.at < 30 * 86400000);
-  S.cals = await DB.get('calendars', null);
+  S.cals = await DB.must('calendars', null);
   if (!Array.isArray(S.cals)) {
     const old = await DB.get('schoolCal', null);
     S.cals = old && old.days && old.days.length ? [Object.assign({ id: 'main' }, old, { name: 'Mon emploi du temps' })] : [];
@@ -143,6 +178,7 @@ async function saveLibrary() {
 }
 async function saveAlarms() {
   await DB.set('alarms', S.alarms);
+  keepCount(S.alarms.length);
   await syncNative();
 }
 async function saveSettings() {
@@ -241,6 +277,11 @@ function inPauseScope(a, p) {
     || (sc.kind === 'cal' && a.schedule.type === 'weekly' && a.schedule.schoolOnly && calIdsOf(a.schedule).includes(sc.id))
     || (sc.kind === 'src' && a.source && a.source.name === sc.name));
 }
+/** Arrête la pause en gardant sa trace (pour ne pas annoncer ensuite de fausses alarmes manquées). */
+function stopPause() {
+  if (S.settings.pause) S.settings.lastPause = { ...S.settings.pause, stoppedAt: Date.now() };
+  delete S.settings.pause;
+}
 function pausedOn(a, ds) {
   const p = activePause();
   return !!p && ds >= p.from && ds <= p.until && inPauseScope(a, p);
@@ -252,24 +293,7 @@ function pauseLabel(p) {
   return `${what} jusqu’au ${fmtShort(parseYmd(p.until))} inclus`;
 }
 
-/* ---------- Icône automatique d'après le titre ---------- */
-const ICONS = [
-  [/\b(debout|lever|reveil|se lever)/, '🌅'], [/\b(casier|dossier)/, '🗂️'], [/\b(usb|cle|docs?)\b/, '💾'],
-  [/\b(sandwich|repas|dejeuner|diner|manger|cuisine)/, '🥪'], [/\b(copies|corriger|correction|notes|bulletin)/, '📝'],
-  [/\b(partir|lycee|cours|classe|college|ecole)/, '🏫'], [/\b(appeler|telephoner|rappeler)/, '📞'],
-  [/\b(rdv|rendez|medecin|dentiste|docteur)/, '🩺'], [/\b(medicament|cachet|pilule)/, '💊'],
-  [/\b(poubelle)/, '🗑️'], [/\b(courses|acheter|supermarche)/, '🛒'], [/\b(sport|courir|gym|piscine)/, '🏃'],
-  [/\b(anniversaire)/, '🎂'], [/\b(train|avion|bus|vol|gare|aeroport)/, '🚆'], [/\b(reunion|conseil|rencontre)/, '👥'],
-  [/\b(payer|facture|impot|loyer|banque)/, '💶'], [/\b(dire|prevenir|annoncer)/, '💬'],
-];
-function iconOf(a) {
-  const t = (a.title || '').trim();
-  if (!t || /^[\p{Extended_Pictographic}\u203c\u2049]/u.test(t)) return '';
-  const n = norm(t);
-  for (const [re, ic] of ICONS) if (re.test(n)) return ic;
-  return '';
-}
-const titleOf = a => { const ic = iconOf(a); return (ic ? ic + ' ' : '') + (a.title || 'Sans titre'); };
+const titleOf = a => a.title || 'Sans titre';
 
 /** Occurrences (objets Date) entre from et to inclus. */
 function occurrences(a, from, to, limit = 1000) {
@@ -285,7 +309,19 @@ function occurrences(a, from, to, limit = 1000) {
     return out;
   }
   let d = new Date(from); d.setHours(0, 0, 0, 0);
-  const end = new Date(to);
+  let end = new Date(to);
+  // règle finie ou calendrier terminé : inutile de chercher plus loin
+  let last = sc.end || '';
+  if (sc.type === 'weekly' && sc.schoolOnly) {
+    let c = '';
+    for (const id of calIdsOf(sc)) { const days = calById(id).days || []; if (days.length && days[days.length - 1] > c) c = days[days.length - 1]; }
+    if (!last || c < last) last = c || '1970-01-01';
+  }
+  if (last) {
+    for (const x of sc.extra || []) if (x > last) last = x;
+    const e = parseYmd(last); e.setHours(23, 59, 0, 0);
+    if (e < end) end = e;
+  }
   for (let i = 0; i < 3700 && d <= end && out.length < limit; i++) {
     if (dayRings(sc, d) && !pausedOn(a, ymd(d))) {
       for (const hm of ringTimes(a, ymd(d))) {
@@ -368,9 +404,9 @@ function fadeControlsHTML(idFade, idMax, curFade, curMax, mode) {
   const selM = v => String(curMax) === String(v) ? 'selected' : '';
   return `<div class="row">
       <div><label class="f">Volume progressif</label>
-        <select id="${idFade}">${first}${FADE_CHOICES.map(([v, l]) => `<option value="${v}" ${selF(v)}>${l}</option>`).join('')}</select></div>
+        <select id="${idFade}" aria-label="Volume progressif">${first}${FADE_CHOICES.map(([v, l]) => `<option value="${v}" ${selF(v)}>${l}</option>`).join('')}</select></div>
       <div><label class="f">Finir au volume max</label>
-        <select id="${idMax}">${firstMax}<option value="0" ${selM('0')}>Non</option><option value="1" ${selM('1')}>Oui</option></select></div>
+        <select id="${idMax}" aria-label="Finir au volume max">${firstMax}<option value="0" ${selM('0')}>Non</option><option value="1" ${selM('1')}>Oui</option></select></div>
     </div>`;
 }
 const soundName = snd => snd ? snd.name : 'Son d’alarme du téléphone';
@@ -435,74 +471,58 @@ async function syncPhotos(force) {
   if (changed) await DB.set('photoKeys', S.photoKeys);
 }
 
-function nativePayload() {
-  const now = new Date();
+/** Programme des 400 prochains jours : { defs: {id: contenu}, occ: [[nid, id, instant, jour, heure]] }.
+ *  Jour et heure servent au module Android à recaler l'alarme si le téléphone change de fuseau. */
+const occNid = (id, ds, hm) => hashInt(id + '|' + ds + '|' + hm);
+function nativePlan() {
+  const now = new Date(), nowMs = now.getTime();
   const to = addDays(now, HORIZON_DAYS);
-  const list = [];
-  const used = new Set([1888888888]);
+  const defs = {}, occ = [];
+  const used = new Set([REMINDER]);
   const uniq = n => { while (used.has(n)) n = n % 99999989 + 1; used.add(n); return n; };
   payloadErrors = [];
   for (const a of S.alarms) {
     if (!a.enabled) continue;
-    let occ = [];
+    let list = [];
     // une alarme mal formée ne doit jamais empêcher de programmer les autres
-    try { occ = occurrences(a, now, to, 200); } catch (e) { payloadErrors.push(`« ${a.title || 'Alarme'} » : ${e.message || e}`); }
-    for (const d of occ) {
-      list.push({
-        nid: uniq(hashInt(a.id + '|' + d.getTime())),
-        at: d.getTime(),
-        title: a.title || 'Alarme',
-        body: a.description || '',
-        color: colorOf(a),
-        levelLabel: levelOf(a) ? levelOf(a).label : '',
-        mode: a.mode || 'alarm',
-        alarmId: a.id,
-        hasExtras: !!((a.photos && a.photos.length) || a.contact || a.place),
-        ...extrasPayload(a),
-        soundUri: effRing(a).sound ? effRing(a).sound.uri : '',
-        durationMin: effRing(a).durationMin,
-        repeats: effRing(a).repeats,
-        fadeSec: effRing(a).fadeSec,
-        maxVol: effRing(a).maxVol,
-        speak: !!S.settings.speak,
-        ringIndex: 0,
-      });
-    }
+    try { list = occurrences(a, now, to, 900); } catch (e) { payloadErrors.push(`« ${a.title || 'Alarme'} » : ${e.message || e}`); }
+    if (!list.length) continue;
+    const e = effRing(a);
+    defs[a.id] = {
+      title: a.title || 'Alarme', body: a.description || '', color: colorOf(a),
+      levelLabel: levelOf(a) ? levelOf(a).label : '', mode: a.mode || 'alarm', alarmId: a.id,
+      ...extrasPayload(a),
+      soundUri: e.sound ? e.sound.uri : '', durationMin: e.durationMin, repeats: e.repeats, fadeSec: e.fadeSec, maxVol: e.maxVol,
+      speak: !!S.settings.speak,
+    };
+    for (const d of list) { const ds = ymd(d), hm = fmtTime(d); occ.push([uniq(occNid(a.id, ds, hm)), a.id, d.getTime(), ds, hm]); }
   }
-  const nowMs0 = now.getTime();
   const tr = effRing({});
   for (const t of S.timers || []) {
-    if (!t.endAt || t.endAt <= nowMs0) continue;
-    list.push({
-      nid: uniq(hashInt('timer|' + t.id + '|' + t.endAt)), at: t.endAt,
-      title: '⏳ ' + (t.label || 'Compte à rebours terminé'),
-      body: `Compte à rebours de ${fmtDur(t.duration)} terminé.`,
-      color: '#7c3aed', levelLabel: 'Compte à rebours', mode: 'alarm', alarmId: '', hasExtras: false,
-      photoCount: 0, contactName: '', contactPhone: '', placeLabel: '', placeNavUrl: '',
-      soundUri: tr.sound ? tr.sound.uri : '', durationMin: tr.durationMin, repeats: 0,
-      fadeSec: 0, maxVol: tr.maxVol, ringIndex: 0, timer: true,
-    });
+    if (!t.endAt || t.endAt <= nowMs) continue;
+    const id = 'timer|' + t.id;
+    defs[id] = {
+      title: t.label || 'Compte à rebours terminé', body: `Compte à rebours de ${fmtDur(t.duration)} terminé.`,
+      color: '#6b3fa0', levelLabel: 'Compte à rebours', mode: 'alarm', alarmId: '', timer: true,
+      soundUri: tr.sound ? tr.sound.uri : '', durationMin: tr.durationMin, repeats: 0, fadeSec: 0, maxVol: tr.maxVol,
+    };
+    occ.push([uniq(hashInt(id + '|' + t.endAt)), id, t.endAt, '', '']); // durée écoulée : ne dépend pas du fuseau
   }
-  list.sort((x, y) => x.at - y.at);
-  const truncated = list.length > MAX_NATIVE - 1;
-  const kept = list.slice(0, MAX_NATIVE - 1);
-  const beyond = truncated || S.alarms.some(a => a.enabled && nextOcc(a, to));
-  if (beyond && kept.some(x => !x.timer)) {
-    const nowMs = now.getTime();
-    let at = truncated ? kept[kept.length - 1].at - 2 * 86400000 : nowMs + (HORIZON_DAYS - 7) * 86400000;
-    if (at < nowMs + 3600000) at = nowMs + 3600000;
-    const until = new Date(kept[kept.length - 1].at);
-    kept.push({
-      nid: 1888888888, at, title: 'Alarmes : ouvre l’appli',
-      body: `Tes sonneries sont programmées jusqu’au ${fmtShort(until)}. Ouvre l’appli Alarmes pour programmer la suite.`,
-      color: '#64748b', levelLabel: '', mode: 'notif', alarmId: '', hasExtras: false,
-      photoCount: 0, contactName: '', contactPhone: '', placeLabel: '', placeNavUrl: '',
-      soundUri: '', durationMin: 1, repeats: 0, ringIndex: 0,
-    });
+  occ.sort((x, y) => x[2] - y[2]);
+  const count = occ.filter(o => !defs[o[1]].timer).length;
+  const truncated = occ.length > MAX_OCC;
+  if (truncated) occ.length = MAX_OCC;
+  let until = null; // null : tout est programmé, sans limite
+  if (truncated) until = new Date(occ[occ.length - 1][2]);
+  else if (S.alarms.some(a => a.enabled && nextOcc(a, to))) until = to;
+  if (until && count) {
+    defs.rappel = { title: 'Alarmes : ouvre l’appli', body: `Tes sonneries sont programmées jusqu’au ${fmtShort(until)}. Ouvre l’appli Alarmes pour programmer la suite.`, color: '#1f62a8', levelLabel: '', mode: 'notif', alarmId: '' };
+    occ.push([REMINDER, 'rappel', Math.max(until.getTime() - 7 * 86400000, nowMs + 3600000), '', '']);
   }
-  return kept;
+  return { defs, occ, until, count };
 }
 
+const REMINDER = 1888888888;
 let lastSync = { count: 0, until: null };
 let payloadErrors = [];
 /* ---------- Santé des alarmes : alarmes perdues ou manquées ---------- */
@@ -515,17 +535,21 @@ async function checkHealth(reason) {
   let fired = {};
   try { fired = JSON.parse(d.fired || '{}'); } catch (e) { /* ignore */ }
   // 1. Alarmes manquées : devaient sonner (36 h max) mais Android ne les a jamais déclenchées
-  const since = Math.max(Number(d.since) || now, now - 36 * 3600000);
+  const since = Math.max(Number(d.since) || now, now - 36 * 3600000, Number(S.settings.restoredAt) || 0);
+  const pauses = [S.settings.pause, S.settings.lastPause].filter(Boolean);
   const seen = new Set(S.settings.missedSeen || []);
   const missed = [];
   if (since < now - 90000) {
     for (const a of S.alarms) {
       if (!a.enabled) continue;
-      const ref = Math.max(a.updatedAt || 0, a.createdAt || 0);
+      const cal = a.schedule.type === 'weekly' && a.schedule.schoolOnly ? calIdsOf(a.schedule).map(id => calById(id).importedAt || 0) : [];
+      const ref = Math.max(a.updatedAt || 0, a.createdAt || 0, ...cal);
       for (const t of occurrences(a, new Date(since), new Date(now - 90000), 50)) {
         if (t.getTime() <= ref) continue;
-        const nid = hashInt(a.id + '|' + t.getTime());
-        if (fired[nid] || seen.has(nid)) continue;
+        const ds = ymd(t), nid = occNid(a.id, ds, fmtTime(t));
+        if (fired[nid] || fired[hashInt(a.id + '|' + t.getTime())] || seen.has(nid)) continue; // 2e forme : versions 1.x
+        // en pause à ce moment-là (même si la pause est finie depuis) : silence voulu
+        if (pauses.some(p => ds >= p.from && ds <= p.until && (!p.stoppedAt || t.getTime() <= p.stoppedAt) && inPauseScope(a, p))) continue;
         missed.push({ nid, id: a.id, title: a.title || 'Alarme', at: t.getTime() });
       }
     }
@@ -536,7 +560,8 @@ async function checkHealth(reason) {
     for (const m of missed.filter(x => !S.missedLogged.has(x.nid) && S.missedLogged.add(x.nid))) try { await Native.addLog({ msg: `MANQUÉE : « ${m.title} » prévue ${fmtShort(new Date(m.at))} ${fmtTime(new Date(m.at))} n’a pas été déclenchée par Android` }); } catch (e) { /* ignore */ }
   }
   // 2. Alarmes perdues : Android n'a plus la prochaine sonnerie prévue
-  const next = nativePayload().filter(x => !x.timer && x.nid !== 1888888888)[0];
+  const plan = nativePlan(), no = plan.occ.find(o => o[0] !== REMINDER && !plan.defs[o[1]].timer);
+  const next = no && { at: no[2] };
   if (next && Number(d.stored) > 0) {
     const nextAt = Number(d.nextAt) || 0;
     const lost = d.nextOurs ? nextAt > next.at + 60000 : (!nextAt || nextAt > next.at + 60000);
@@ -563,11 +588,11 @@ async function openJournal() {
   const line = o => { const t = new Date(o.t); const bad = /ERREUR|MANQUÉE|PERDUES|ARRÊT FORCÉ|ATTENTION/.test(o.m); return `<div class="logl${bad ? ' bad' : ''}"><span>${fmtShort(t)} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}</span>${esc(o.m)}</div>`; };
   const nx = Number(d.nextAt) ? `${fmtShort(new Date(Number(d.nextAt)))} ${fmtTime(new Date(Number(d.nextAt)))}${d.nextOurs ? '' : ' (autre appli)'}` : 'aucune';
   $('#sheet').innerHTML = `
-  <div class="sheet-head"><button data-jr="close">✕</button><h3>Journal des alarmes</h3><span></span></div>
+  <div class="sheet-head"><button data-jr="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3>Journal des alarmes</h3><span></span></div>
   <div class="sheet-body">
     <p class="note" style="margin-top:0">${d.stored} sonnerie(s) en mémoire · prochaine alarme connue d’Android : <b>${nx}</b>.</p>
     ${d.state ? `<p class="note" style="margin-top:0">${esc(d.state)}</p>` : ''}
-    <div class="btns"><button class="btn small" data-jr="copy">📋 Copier</button><button class="btn small danger" data-jr="clear">Effacer</button></div>
+    <div class="btns"><button class="btn small" data-jr="copy"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg>Copier</button><button class="btn small danger" data-jr="clear">Effacer</button></div>
     <div class="journal">${log.length ? log.slice().reverse().map(line).join('') : '<p class="note">Vide pour l’instant.</p>'}</div>
   </div>`;
   $('#sheet').onclick = async e => {
@@ -594,20 +619,19 @@ async function syncBackup() {
     if (at - now > 23.5 * 3600000 || at - now < 3 * 60000) continue;
     try {
       const r = await Native.clockBackup({ at, label: 'Secours · ' + (a.title || 'Alarme') });
-      if (r && r.created) toast(`🛟 Secours créé dans l’Horloge pour ${fmtTime(new Date(at))}`, 3500);
+      if (r && r.created) toast(`Secours créé dans l’Horloge pour ${fmtTime(new Date(at))}`, 3500);
     } catch (e) { /* ignore */ }
   }
 }
 
 async function syncNative() {
-  const list = nativePayload();
-  const real = list.filter(x => x.nid !== 1888888888);
-  lastSync = { count: real.length, until: real.length ? new Date(real[real.length - 1].at) : null };
-  if (!Native) return;
+  const plan = nativePlan();
+  lastSync = { count: plan.count, until: plan.until };
+  if (!Native || S.broken) return; // base illisible : ne surtout pas vider ce qu'Android a gardé
   try { await syncPhotos(); } catch (e) { /* les photos ne doivent jamais bloquer la programmation */ }
   try {
-    const res = await Native.setAll({ alarms: list, snoozeMin: Number(S.settings.snoozeMin) || 10 });
-    if (res && typeof res.scheduled === 'number' && res.scheduled < list.length) toast(`⚠️ ${list.length - res.scheduled} alarme(s) refusée(s) par Android : voir le journal`, 6000);
+    const res = await Native.setPlan({ defs: plan.defs, occ: plan.occ, alive: S.alarms.filter(a => a.enabled).map(a => a.id), snoozeMin: Number(S.settings.snoozeMin) || 10 });
+    if (res && res.failed > 0) toast(`${res.failed} alarme(s) refusée(s) par Android : voir le journal`, 6000);
   } catch (e) {
     toast('Programmation Android impossible : ' + (e.message || e), 6000);
     try { await Native.addLog({ msg: 'ERREUR : programmation impossible (' + (e.message || e) + ')' }); } catch (e2) { /* ignore */ }
@@ -641,7 +665,7 @@ function showRing(a, when, ringIndex = 0) {
   const r = $('#ring');
   const eff = effRing(a);
   clearTimeout(ringTimer);
-  r.style.setProperty('--c', colorOf(a));
+  r.style.setProperty('--c', cssColor(a));
   r.innerHTML = `
     <div class="t">${fmtTime(when || new Date())}</div>
     <div style="text-align:center;opacity:.9;text-transform:uppercase;letter-spacing:.1em;font-size:13px">${esc(levelOf(a) ? levelOf(a).label : '')}</div>
@@ -649,8 +673,8 @@ function showRing(a, when, ringIndex = 0) {
     ${(a.photos || []).length ? `<div class="ring-photos">${a.photos.map(p => `<img src="${p}" alt="">`).join('')}</div>` : ''}
     <div class="box">${esc(a.description || '(pas de description)')}</div>
     ${a.contact?.phone || a.place ? `<div class="btns">
-      ${a.contact?.phone ? `<a class="btn" href="tel:${esc(a.contact.phone.replace(/[^\d+]/g, ''))}">📞 Appeler</a>` : ''}
-      ${a.place ? `<a class="btn" href="${esc(placeNavUrl(a.place))}" target="_blank" rel="noopener">📍 Itinéraire</a>` : ''}
+      ${a.contact?.phone ? `<a class="btn" href="tel:${esc(a.contact.phone.replace(/[^\d+]/g, ''))}"><svg class="i" aria-hidden="true"><use href="#i-tel"/></svg>Appeler</a>` : ''}
+      ${a.place ? `<a class="btn" href="${esc(placeNavUrl(a.place))}" target="_blank" rel="noopener"><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg>Itinéraire</a>` : ''}
     </div>` : ''}
     <div class="btns">
       <button class="btn" data-r="snooze">Snooze ${S.settings.snoozeMin} min</button>
@@ -687,7 +711,7 @@ function webTick() {
   for (const t of S.timers || []) {
     if (t.endAt && t.endAt <= Date.now() && !t.rang) {
       t.rang = true; DB.set('timers', S.timers);
-      showRing({ id: 'timer', title: '⏳ ' + (t.label || 'Compte à rebours terminé'), description: `Compte à rebours de ${fmtDur(t.duration)} terminé.`, color: '#7c3aed', customColor: true, ring: { repeats: 0, fadeSec: 0 }, photos: [] }, new Date());
+      showRing({ id: 'timer', title: (t.label || 'Compte à rebours terminé'), description: `Compte à rebours de ${fmtDur(t.duration)} terminé.`, color: '#6b3fa0', customColor: true, ring: { repeats: 0, fadeSec: 0 }, photos: [] }, new Date());
     }
   }
   const now = new Date();
@@ -727,26 +751,18 @@ function render() {
 
 /* ---------- Vue liste ---------- */
 function alarmCard(a, when) {
-  const clips = [
-    a.photos && a.photos.length ? '📷' : '',
-    a.contact ? '👤' : '',
-    a.place ? '📍' : '',
-    a.source ? '📥' : '',
-    a.event ? (a.event.missing ? '⚠️📅' : '📅') : '',
-    a.mode === 'notif' ? '🔕' : '',
-  ].join('');
-  const rec = a.schedule.type !== 'dates' ? '↻ ' : '';
-  const sub = rec + (when ? `${capital(relDay(when))} · ${scheduleSummary(a)}` : scheduleSummary(a));
+  const clips = [a.photos && a.photos.length && 'camera', a.contact && 'user', a.place && 'pin', a.source && 'import', a.event && (a.event.missing ? 'alert' : 'cal'), a.mode === 'notif' && 'belloff'].filter(Boolean).map(ic).join('');
+  const sub = when ? `${capital(relDay(when))} · ${scheduleSummary(a)}` : scheduleSummary(a);
   const picking = S.selMode && (S.tab === 'list' || S.tab === 'calendar');
   const picked = picking && S.sel.has(a.id);
-  return `<div class="card alarm ${a.enabled ? '' : 'off'} ${picked ? 'picked' : ''}" style="--c:${colorOf(a)}" ${picking ? `data-pick="${a.id}"` : `data-open="${a.id}"`}>
-      <div class="time">${esc(isRel(a) ? (when ? fmtTime(when) : '⏱') : a.time)}</div>
+  return `<div class="card alarm ${a.enabled ? '' : 'off'} ${picked ? 'picked' : ''}" style="--c:${cssColor(a)}" ${picking ? `data-pick="${a.id}"` : `data-open="${a.id}"`}>
+      <div class="time">${isRel(a) ? (when ? fmtTime(when) : ic('timer')) : esc(a.time)}</div>
       <div class="info">
         <div class="title">${esc(titleOf(a))}</div>
-        <div class="sub">${esc(sub)}</div>
+        <div class="sub">${a.schedule.type !== 'dates' ? ic('rep') : ''}${esc(sub)}</div>
         ${clips ? `<div class="clips">${clips}</div>` : ''}
       </div>
-      ${picking ? `<span class="selbox">${picked ? '✓' : ''}</span>` : `<label class="switch" data-stop="1"><input type="checkbox" data-toggle="${a.id}" ${a.enabled ? 'checked' : ''}><span></span></label>`}
+      ${picking ? `<span class="selbox">${picked ? '✓' : ''}</span>` : `<label class="switch" data-stop="1"><input type="checkbox" aria-label="Activer « ${esc(a.title || 'Alarme')} »" data-toggle="${a.id}" ${a.enabled ? 'checked' : ''}><span></span></label>`}
     </div>`;
 }
 
@@ -754,7 +770,7 @@ function groupCard(g) {
   const first = g.items[0], a = first.a, open = S.openGroups.has(g.key);
   const last = g.items[g.items.length - 1];
   const span = first.n ? `${capital(relDay(first.n))}${g.items.length > 1 && last.n ? ' → ' + fmtShort(last.n) : ''}` : 'Terminées';
-  return `<div class="card alarmgrp ${open ? 'open' : ''}" style="--c:${colorOf(a)}" data-grp="${esc(g.key)}">
+  return `<div class="card alarmgrp ${open ? 'open' : ''}" style="--c:${cssColor(a)}" data-grp="${esc(g.key)}">
       <div class="time">${esc(a.time)}</div>
       <div class="info"><div class="title">${esc(titleOf(a))}</div><div class="sub">${g.items.length} dates · ${esc(span)}</div></div>
       <span class="gcount">${g.items.length}<i>${open ? '▲' : '▼'}</i></span>
@@ -786,11 +802,22 @@ function healthInfo() {
     if (ko.length) return { lvl: 'warn', txt: 'À régler : ' + ko.join(', ') };
   }
   if (!lastSync.count) return { lvl: 'ok', txt: 'Aucune sonnerie à programmer' };
-  return { lvl: 'ok', txt: `Tout est programmé · ${lastSync.count} sonnerie${lastSync.count > 1 ? 's' : ''} confiée${lastSync.count > 1 ? 's' : ''} à Android pour les 2 prochains mois (renouvelé à chaque ouverture)` };
+  return { lvl: 'ok', txt: lastSync.until ? `Tout est programmé jusqu’au ${fmtShort(lastSync.until)}` : 'Tout est programmé' };
+}
+/** Cadran de 24 h : les sonneries du jour, et l'aiguille à l'heure qu'il est. */
+function dialHTML(day, now) {
+  const pt = (h, r) => { const t = (h * 15 - 90) * Math.PI / 180; return [75 + r * Math.cos(t), 75 + r * Math.sin(t)].map(x => x.toFixed(1)); };
+  let g = '';
+  for (let k = 0; k < 48; k++) { const [a, b] = pt(k / 2, 68), [c, d] = pt(k / 2, k % 4 ? 62 : 57); g += `<path class="tk" d="M${a} ${b}L${c} ${d}"/>`; }
+  for (const [t, x, y] of [[0, 75, 29], [6, 119, 79], [12, 75, 130], [18, 29, 79]]) g += `<text x="${x}" y="${y}">${t}</text>`;
+  for (const x of day) { const [a, b] = pt(x.d.getHours() + x.d.getMinutes() / 60, 68); g += `<circle class="dt ${x.d < now ? 'past' : ''}" cx="${a}" cy="${b}" r="6" style="--c:${cssColor(x.a)}"/>`; }
+  const [a, b] = pt(now.getHours() + now.getMinutes() / 60, 50);
+  const lab = day.length ? 'Sonneries du jour : ' + day.map(x => `${fmtTime(x.d)} ${x.a.title || 'Alarme'}`).join(', ') : 'Aucune sonnerie aujourd’hui';
+  return `<svg class="dial" viewBox="-4 -4 158 158" role="img" aria-label="${esc(lab)}">${g}<path class="hd" d="M75 75L${a} ${b}"/><circle class="hc" cx="75" cy="75" r="4"/></svg>`;
 }
 function todayCardHTML() {
   const now = new Date();
-  const t0 = today0(), t1 = new Date(t0.getTime() + 86400000 - 1);
+  const t0 = today0(), t1 = new Date(t0.getTime()); t1.setHours(23, 59, 59);
   const day = [];
   let next = null;
   for (const a of S.alarms) {
@@ -801,19 +828,19 @@ function todayCardHTML() {
   }
   day.sort((x, y) => x.d - y.d);
   const h = healthInfo(), p = activePause();
-  const shown = day.length > 9 ? day.filter(x => x.d >= now).slice(0, 9) : day;
-  return `<div class="card today" id="todayCard">
-    <div class="tnext" ${next ? `data-open="${next.a.id}"` : ''}>
-      ${next ? `<div class="tlabel">Prochaine sonnerie · ${countdown(next.d - now)}</div>
-        <div class="tmain"><span class="ttime">${fmtTime(next.d)}</span><span class="ttitle">${esc(titleOf(next.a))}</span></div>
-        <div class="tsub">${capital(relDay(next.d))}</div>`
-      : `<div class="tlabel">Prochaine sonnerie</div><div class="tmain"><span class="ttitle">Aucune alarme à venir</span></div>`}
+  return `<div class="today" id="todayCard">
+    <div class="hero">
+      <div class="tnext" ${next ? `data-open="${next.a.id}" role="button" tabindex="0"` : ''}>
+        <div class="tlabel">Prochaine</div>
+        ${next ? `<div class="ttime">${fmtTime(next.d)}</div><div class="ttitle">${esc(titleOf(next.a))}</div>
+        <div class="tsub">${ymd(next.d) === ymd(now) ? '' : esc(relDay(next.d)) + ' · '}${countdown(next.d - now)}</div>` : '<div class="ttitle">Aucune alarme à venir</div>'}
+      </div>
+      ${dialHTML(day, now)}
     </div>
-    ${day.length ? `<div class="tline">${shown.map(x => `<button class="tdot ${x.d < now ? 'past' : ''}" style="--c:${colorOf(x.a)}" data-open="${x.a.id}"><b>${fmtTime(x.d)}</b><span>${esc(titleOf(x.a))}</span></button>`).join('')}${shown.length < day.length ? `<span class="tmore">${day.length - shown.length} déjà passée${day.length - shown.length > 1 ? 's' : ''}</span>` : ''}</div>` : `<div class="note" style="margin:8px 0 0">Rien d’autre aujourd’hui.</div>`}
-    ${p ? `<div class="tpause">⏸ <b>En pause</b> : ${esc(pauseLabel(p))} <button class="btn small" data-pause="open">Modifier</button> <button class="btn small" data-pause="stop">Reprendre</button></div>` : ''}
+    ${p ? `<div class="tpause">${ic('pause')}<span><b>En pause</b> : ${esc(pauseLabel(p))}</span><button class="btn small" data-pause="open">Modifier</button><button class="btn small" data-pause="stop">Reprendre</button></div>` : ''}
     <div class="tfoot">
-      <button class="health ${h.lvl}" data-gohealth="1"><i></i>${esc(h.txt)}</button>
-      ${p ? '' : '<button class="btn small" data-pause="open">⏸ Pause</button>'}
+      <button class="health ${h.lvl}" data-gohealth="1"><i></i><span>${esc(h.txt)}</span></button>
+      ${p ? '' : `<button class="btn small line" data-pause="open">${ic('pause')}Pause</button>`}
     </div>
   </div>`;
 }
@@ -833,7 +860,7 @@ function openPause(draft) {
   const chip = (sc, label) => `<button class="chip ${has(sc) ? 'on' : ''}" data-psc='${esc(JSON.stringify(sc))}'>${esc(label)}</button>`;
   const n = S.alarms.filter(a => a.enabled && inPauseScope(a, st)).length;
   $('#sheet').innerHTML = `
-  <div class="sheet-head"><button data-pz="close">✕</button><h3>Mettre en pause</h3><button class="save" data-pz="save">Valider</button></div>
+  <div class="sheet-head"><button data-pz="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3>Mettre en pause</h3><button class="save" data-pz="save">Valider</button></div>
   <div class="sheet-body">
     <p class="note" style="margin-top:0">Vacances, maladie, grève : les alarmes choisies ne sonnent pas jusqu’à la date indiquée, puis reprennent toutes seules. Rien n’est supprimé.</p>
     <label class="f">Jusqu’au (inclus)</label>
@@ -870,8 +897,8 @@ function openPause(draft) {
     }
     const done = async msg => { $('#sheet').onclick = null; closeSheet(); await saveSettings(); render(); toast(msg, 3500); };
     if (b.dataset.pz === 'close') { $('#sheet').onclick = null; closeSheet(); }
-    if (b.dataset.pz === 'stop') { delete S.settings.pause; logAction('pause arrêtée'); await done('Pause arrêtée : les alarmes sonnent à nouveau'); }
-    if (b.dataset.pz === 'save') { S.settings.pause = st; logAction('PAUSE : ' + pauseLabel(st)); await done('⏸ En pause : ' + pauseLabel(st)); }
+    if (b.dataset.pz === 'stop') { stopPause(); logAction('pause arrêtée'); await done('Pause arrêtée : les alarmes sonnent à nouveau'); }
+    if (b.dataset.pz === 'save') { stopPause(); S.settings.pause = st; logAction('PAUSE : ' + pauseLabel(st)); await done('En pause : ' + pauseLabel(st)); }
   };
   showSheet();
 }
@@ -884,9 +911,9 @@ function renderList(v) {
   }
   if (!$('#listSearch', v)) {
     v.innerHTML = `<div class="searchbar">
-        <input type="search" id="listSearch" placeholder="🔍 Rechercher un mot…" autocomplete="off">
-        <button class="btn small" data-cmdopen="1" aria-label="Commande">✍️</button>
-        <button class="btn small" data-sel="toggle" id="selToggle"></button>
+        <input type="search" id="listSearch" placeholder="Rechercher" aria-label="Rechercher une alarme" autocomplete="off">
+        <button class="btn ib" data-cmdopen="1" aria-label="Commande en une phrase">${ic('pen')}</button>
+        <button class="btn ib" data-sel="toggle" id="selToggle"></button>
       </div><div id="listBody"></div>`;
     $('#listSearch', v).value = S.search;
   }
@@ -896,7 +923,8 @@ function renderList(v) {
 function renderListBody() {
   const body = $('#listBody');
   if (!body) return;
-  $('#selToggle').textContent = S.selMode ? 'Terminer' : 'Sélectionner';
+  const st = $('#selToggle');
+  st.innerHTML = S.selMode ? 'Terminer' : ic('sel'); st.setAttribute('aria-label', S.selMode ? 'Terminer la sélection' : 'Sélectionner plusieurs alarmes');
   const now = new Date();
   const withNext = S.alarms.map(a => ({ a, n: a.enabled ? nextOcc(a, now) : null }));
   let items = withNext;
@@ -906,10 +934,10 @@ function renderListBody() {
   items = items.filter(x => listMatches(x.a));
   S.visibleIds = items.map(x => x.a.id);
 
-  const groups = { '↻ Récurrentes désactivées': [], "Aujourd'hui": [], 'Demain': [], 'Cette semaine': [], 'Plus tard': [], 'Désactivées ou terminées': [] };
+  const groups = { 'Récurrentes désactivées': [], "Aujourd'hui": [], 'Demain': [], 'Cette semaine': [], 'Plus tard': [], 'Désactivées ou terminées': [] };
   const t0 = today0();
   for (const x of items) {
-    if (!x.a.enabled && x.a.schedule.type !== 'dates' && nextOcc({ ...x.a, enabled: true })) { groups['↻ Récurrentes désactivées'].push(x); continue; }
+    if (!x.a.enabled && x.a.schedule.type !== 'dates' && nextOcc({ ...x.a, enabled: true })) { groups['Récurrentes désactivées'].push(x); continue; }
     if (!x.n) { groups['Désactivées ou terminées'].push(x); continue; }
     const diff = Math.floor((new Date(x.n).setHours(0, 0, 0, 0) - t0) / 86400000);
     if (diff === 0) groups["Aujourd'hui"].push(x);
@@ -928,13 +956,12 @@ function renderListBody() {
   if (plain) html = todayCardHTML() + html;
   if (((S.missed && S.missed.length) || S.lost) && !S.selMode) {
     const m = S.missed || [];
-    html += `<div class="card banner danger">⚠️ <b>${m.length ? (m.length > 1 ? m.length + ' alarmes manquées' : 'Alarme manquée') : 'Alarmes effacées par le système'}</b>
+    html += `<div class="card banner danger"><svg class="i" aria-hidden="true"><use href="#i-alert"/></svg><b>${m.length ? (m.length > 1 ? m.length + ' alarmes manquées' : 'Alarme manquée') : 'Alarmes effacées par le système'}</b>
       <div class="note">${m.slice(0, 3).map(x => `« ${esc(x.title)} » ${relDay(new Date(x.at))} à ${fmtTime(new Date(x.at))}`).join('<br>')}${m.length ? '<br>' : ''}${m.length > 1 ? 'Android ne les a pas déclenchées' : m.length ? 'Android ne l’a pas déclenchée' : 'Android n’avait plus tes prochaines alarmes'} : l’appli a sans doute été arrêtée par le système. Les prochaines sont reprogrammées. Vérifie le « Démarrage automatique » dans Réglages.</div>
       <div class="btns" style="margin:8px 0 0"><button class="btn small" data-health="settings">Réglages</button><button class="btn small" data-health="journal">Journal</button><button class="btn small" data-health="ok">OK</button></div></div>`;
   }
-  if (schoolEnding() && !S.selMode) html += `<div class="card banner" data-goschool="1">🗓️ <b>Calendriers</b><div class="note">${esc(schoolEnding())} Touche ici.</div></div>`;
-  if (S.update && !S.selMode) html += `<div class="card banner upd" data-goupdate="1">⬆️ <b>Nouvelle version ${esc(S.update.version)} disponible</b><div class="note">Touche ici pour mettre à jour (tes alarmes sont conservées).</div></div>`;
-  if (backupDue() && !S.selMode) html += `<div class="card banner" data-gobackup="1">💾 <b>Pense à sauvegarder tes alarmes</b><div class="note">${backupStatus()} Touche ici pour le faire.</div></div>`;
+  if (schoolEnding() && !S.selMode) html += `<div class="card banner" data-goschool="1"><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg><b>Calendriers</b><div class="note">${esc(schoolEnding())} Touche ici.</div></div>`;
+  if (backupDue() && !S.selMode) html += `<div class="card banner" data-gobackup="1"><svg class="i" aria-hidden="true"><use href="#i-save"/></svg><b>Pense à sauvegarder tes alarmes</b><div class="note">${backupStatus()} Touche ici pour le faire.</div></div>`;
   if (S.search.trim()) html += `<p class="note" style="margin:0 4px 8px">${items.length} résultat${items.length > 1 ? 's' : ''} pour « ${esc(S.search.trim())} »</p>`;
   if (S.selMode) {
     const allIn = items.length && items.every(x => S.sel.has(x.a.id));
@@ -993,7 +1020,7 @@ function updateSelBar() {
   bar.innerHTML = `<div class="selcount"><b>${n}</b> sélectionnée${n > 1 ? 's' : ''}</div>
     ${moreSim || nDates > 1 ? `<div class="selbtns two">
       ${moreSim ? `<button class="btn small" data-sb="similar">≈ Semblables (+${moreSim})</button>` : '<span></span>'}
-      ${nDates > 1 ? `<button class="btn small" data-sb="dates">📅 Choisir les dates (${nDates})</button>` : '<span></span>'}
+      ${nDates > 1 ? `<button class="btn small" data-sb="dates"><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg>Choisir les dates (${nDates})</button>` : '<span></span>'}
     </div>` : ''}
     <div class="selbtns">
       <button class="btn small primary" data-sb="edit" ${dis}>Modifier</button>
@@ -1050,7 +1077,7 @@ async function selAction(act) {
   }
   if (act === 'dates') { openDatesPicker([...ids]); return; }
   if (act === 'on' || act === 'off') {
-    S.alarms.forEach(a => { if (ids.has(a.id)) a.enabled = act === 'on'; });
+    S.alarms.forEach(a => { if (ids.has(a.id)) { a.enabled = act === 'on'; a.updatedAt = Date.now(); } });
     logAction(`${act === 'on' ? 'activation' : 'désactivation'} de ${n} alarme(s) : ${S.alarms.filter(a => ids.has(a.id)).slice(0, 3).map(descA).join(', ')}`);
     await saveAlarms(); refreshView();
     toast(`${n} alarme(s) ${act === 'on' ? 'activée(s)' : 'désactivée(s)'}`);
@@ -1086,14 +1113,14 @@ function openToggleChoice(a) {
   ED = null; BE = null; DP = null; CF = null; CMD = null;
   const n = nextOcc(a);
   $('#sheet').innerHTML = `
-  <div class="sheet-head"><button data-tc="close">✕</button><h3>Éteindre l’alarme</h3><span></span></div>
+  <div class="sheet-head"><button data-tc="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3>Éteindre l’alarme</h3><span></span></div>
   <div class="sheet-body">
-    <div class="card"><b>${esc(titleOf(a))}</b><div class="note" style="margin:0">↻ ${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}</div></div>
+    <div class="card"><b>${esc(titleOf(a))}</b><div class="note" style="margin:0"><svg class="i" aria-hidden="true"><use href="#i-rep"/></svg>${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}</div></div>
     <p class="note">C’est une alarme qui se répète. Que veux-tu faire ?</p>
     <div class="btns" style="flex-direction:column;align-items:stretch">
-      <button class="btn primary" data-tc="skip">⏭ Sauter seulement ${esc(relDay(n))} à ${fmtTime(n)}</button>
-      <button class="btn" data-tc="off">⏸ Désactiver tous les jours</button>
-      <button class="btn" data-tc="close">Annuler</button>
+      <button class="btn primary" data-tc="skip"><svg class="i" aria-hidden="true"><use href="#i-skip"/></svg>Sauter seulement ${esc(relDay(n))} à ${fmtTime(n)}</button>
+      <button class="btn" data-tc="off"><svg class="i" aria-hidden="true"><use href="#i-pause"/></svg>Désactiver tous les jours</button>
+      <button class="btn" data-tc="close" aria-label="Fermer">Annuler</button>
     </div>
     <p class="note">« Sauter » : elle ne sonnera pas ce jour-là, puis reprendra normalement. « Désactiver » : elle ne sonnera plus du tout tant que tu ne la rallumes pas.</p>
   </div>`;
@@ -1131,13 +1158,13 @@ function openTrash() {
   }
   const gl = [...groups.values()];
   $('#sheet').innerHTML = `
-  <div class="sheet-head"><button data-tr="close">✕</button><h3>Corbeille</h3><span></span></div>
+  <div class="sheet-head"><button data-tr="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3>Corbeille</h3><span></span></div>
   <div class="sheet-body">
     <p class="note" style="margin-top:0">Les alarmes supprimées sont gardées 30 jours. Touche « Restaurer » pour les remettre telles quelles.</p>
     ${gl.length ? gl.map((g, i) => `<div class="card">
       <div class="note" style="margin:0">${fmtShort(new Date(g.at))} ${fmtTime(new Date(g.at))} · ${esc(g.why)}</div>
       <div style="margin:4px 0 8px"><b>${g.items.length > 1 ? g.items.length + ' alarmes' : esc(titleOf(g.items[0].a))}</b>${g.items.length > 1 ? `<div class="note" style="margin:0">${esc([...new Set(g.items.map(t => t.a.title || 'Alarme'))].slice(0, 4).join(', '))}</div>` : `<div class="note" style="margin:0">${esc(isRel(g.items[0].a) ? relLabel(g.items[0].a.schedule.rel) : g.items[0].a.time)} · ${esc(scheduleSummary(g.items[0].a))}</div>`}</div>
-      <button class="btn small primary" data-trr="${i}">↺ Restaurer</button></div>`).join('') : '<p class="note">La corbeille est vide.</p>'}
+      <button class="btn small primary" data-trr="${i}"><svg class="i" aria-hidden="true"><use href="#i-undo"/></svg>Restaurer</button></div>`).join('') : '<p class="note">La corbeille est vide.</p>'}
   </div>`;
   $('#sheet').onclick = async e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -1150,7 +1177,7 @@ function openTrash() {
         const a = clone(t.a);
         if (ids.has(a.id)) a.id = uid();
         S.alarms.push(a); n++;
-        if (a.source && a.source.key && S.skip[a.source.name]) S.skip[a.source.name] = S.skip[a.source.name].filter(k => k !== a.source.key);
+        if (a.source && a.source.key && S.skip[a.source.name]) S.skip[a.source.name] = S.skip[a.source.name].filter(k => k !== a.source.key && k !== skipKey(a.source.key, a.source.day));
       }
       S.trash = S.trash.filter(t => !g.items.includes(t));
       await DB.set('trash', S.trash); await DB.set('importSkip', S.skip);
@@ -1170,8 +1197,8 @@ function similarOf(a) { const k = simKey(a); return S.alarms.filter(b => simKey(
 async function rememberDeleted(list) {
   let n = 0;
   for (const a of list) if (a.source && a.source.key && a.source.name) {
-    const arr = S.skip[a.source.name] || (S.skip[a.source.name] = []);
-    if (!arr.includes(a.source.key)) { arr.push(a.source.key); n++; }
+    const arr = S.skip[a.source.name] || (S.skip[a.source.name] = []), k = skipKey(a.source.key, a.source.day);
+    if (!arr.includes(k)) { arr.push(k); n++; }
   }
   if (n) await DB.set('importSkip', S.skip);
 }
@@ -1224,8 +1251,8 @@ function renderConflicts() {
           <button data-cfd="${i}" class="${nDel && nDel === g.hits.length ? 'on' : ''}">Supprimer l’ancienne</button>
         </div>
         <button class="linkbtn" data-cfo="${i}">${CF.open === i ? '▲ Masquer les dates' : '▼ Choisir date par date'}${nDel && nDel < g.hits.length ? ` (${nDel} à supprimer)` : ''}</button>
-        ${CF.open === i ? `<div class="cfdates">${g.hits.map((h, j) => { const on = g.pick ? g.pick.has(j) : g.del; return `<button class="chip ${on ? 'del' : ''}" data-cfx="${i}:${j}">${on ? '✕ ' : ''}${fmtShort(new Date(h.at))} ${fmtTime(new Date(h.at))}</button>`; }).join('')}
-          <p class="note">Touche une date pour la supprimer (✕) ou la garder.</p></div>` : ''}
+        ${CF.open === i ? `<div class="cfdates">${g.hits.map((h, j) => { const on = g.pick ? g.pick.has(j) : g.del; return `<button class="chip ${on ? 'del' : ''}" data-cfx="${i}:${j}">${on ? '× ' : ''}${fmtShort(new Date(h.at))} ${fmtTime(new Date(h.at))}</button>`; }).join('')}
+          <p class="note">Touche une date pour la supprimer (×) ou la garder.</p></div>` : ''}
       </div>`;
     }).join('')}
     <div class="btns">
@@ -1311,12 +1338,12 @@ function renderDates() {
     if (!p.map[s]) return {};
     const n = p.map[s].length;
     return p.del.has(s) ? { cls: 'except dpd', inner: n > 1 ? `<small class="dpn">×${n}</small>` : '' }
-      : { cls: 'hit', style: '--c:#16a34a', inner: n > 1 ? `<small class="dpn">×${n}</small>` : '' };
+      : { cls: 'hit', style: '--c:var(--ok)', inner: n > 1 ? `<small class="dpn">×${n}</small>` : '' };
   });
   const s = $('#sheet');
   s.innerHTML = `
   <div class="sheet-head">
-    <button data-dp="close">✕</button>
+    <button data-dp="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
     <h3>Choisir les dates</h3>
     <span></span>
   </div>
@@ -1331,7 +1358,7 @@ function renderDates() {
     ${cal}
     <p class="note">${nd ? `<b>${nd}</b> date(s) à supprimer${nAl !== nd ? ` (${nAl} alarmes)` : ''}.` : 'Aucune date choisie.'} Les dates importées supprimées ne seront pas recréées au prochain import du fichier.</p>
     <div class="btns">
-      <button class="btn danger" data-dp="apply" ${nd ? '' : 'disabled'}>🗑 Supprimer ${nd || ''} date${nd > 1 ? 's' : ''}</button>
+      <button class="btn danger" data-dp="apply" ${nd ? '' : 'disabled'}><svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>Supprimer ${nd || ''} date${nd > 1 ? 's' : ''}</button>
     </div>
   </div>`;
 }
@@ -1435,7 +1462,7 @@ function renderBulk() {
   const s = $('#sheet');
   s.innerHTML = `
   <div class="sheet-head">
-    <button data-be="close">✕</button>
+    <button data-be="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
     <h3>Modifier ${n} alarme${n > 1 ? 's' : ''}</h3>
     <button class="save" data-be="apply">Appliquer</button>
   </div>
@@ -1452,7 +1479,7 @@ function renderBulk() {
     <p class="note">Négatif = plus tôt. Dates choisies, exceptions et périodes sont décalées ; les jours de la semaine aussi. Les répétitions « jours du mois » ne bougent pas.</p>
 
     <label class="f">Type</label>
-    <select id="beMode">
+    <select id="beMode" aria-label="Type">
       <option value="">Ne pas changer</option>
       <option value="alarm" ${b.mode === 'alarm' ? 'selected' : ''}>Sonnerie d'alarme</option>
       <option value="notif" ${b.mode === 'notif' ? 'selected' : ''}>Rappel discret</option>
@@ -1460,20 +1487,20 @@ function renderBulk() {
 
     <label class="f">Urgence (couleur)</label>
     <div class="chips" style="margin-bottom:6px"><button class="chip ${b.level === '' ? 'on' : ''}" data-be-level="">Ne pas changer</button></div>
-    <div class="levels">${LEVELS.map(l => `<button data-be-level="${l.id}" class="${b.level === l.id ? 'on' : ''}" style="--c:${l.color}">${l.label}</button>`).join('')}</div>
-    <label class="custom-color"><input type="color" id="beColor" value="${b.color || '#7c3aed'}"> Autre couleur${b.level === 'custom' ? ' (choisie)' : ''}</label>
+    <div class="levels">${LEVELS.map(l => `<button data-be-level="${l.id}" class="${b.level === l.id ? 'on' : ''}" style="--c:${cssLevel(l.id)}">${l.label}</button>`).join('')}</div>
+    <label class="custom-color"><input type="color" id="beColor" value="${b.color || '#6b3fa0'}"> Autre couleur${b.level === 'custom' ? ' (choisie)' : ''}</label>
 
     <div class="card" style="margin-top:14px">
       <b>Sonnerie</b>
       <label class="f">Son</label>
       ${seg('snd', b.soundMode, [['keep', 'Ne pas changer'], ['default', 'Par défaut'], ['set', 'Choisir']])}
-      ${b.soundMode === 'set' ? `<div class="attach" style="margin-top:8px"><span>🎵</span><div class="t"><b>${esc(b.sound ? b.sound.name : 'Aucun son choisi')}</b></div>${isNative && b.sound ? '<button class="btn small" data-be="preview">▶</button>' : ''}</div>
+      ${b.soundMode === 'set' ? `<div class="attach" style="margin-top:8px"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(b.sound ? b.sound.name : 'Aucun son choisi')}</b></div>${isNative && b.sound ? '<button class="btn small" data-be="preview"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>' : ''}</div>
         ${isNative ? `<div class="btns" style="margin-top:0"><button class="btn small" data-be="sysSound">Sons du téléphone</button><button class="btn small" data-be="fileSound">Fichier audio</button></div>` : '<p class="note">Choix du son : dans l’appli Android.</p>'}` : ''}
       <div class="row">
         <div><label class="f">Durée</label>
-          <select id="beDur"><option value="">Ne pas changer</option><option value="def" ${b.dur === 'def' ? 'selected' : ''}>Par défaut</option>${DUR_CHOICES.map(x => `<option value="${x}" ${b.dur === String(x) ? 'selected' : ''}>${x} min</option>`).join('')}</select></div>
+          <select id="beDur" aria-label="Durée de sonnerie"><option value="">Ne pas changer</option><option value="def" ${b.dur === 'def' ? 'selected' : ''}>Par défaut</option>${DUR_CHOICES.map(x => `<option value="${x}" ${b.dur === String(x) ? 'selected' : ''}>${x} min</option>`).join('')}</select></div>
         <div><label class="f">Répétitions</label>
-          <select id="beRep"><option value="">Ne pas changer</option><option value="def" ${b.rep === 'def' ? 'selected' : ''}>Par défaut</option>${REP_CHOICES.map(x => `<option value="${x}" ${b.rep === String(x) ? 'selected' : ''}>${x === 0 ? 'Aucune' : x + ' fois'}</option>`).join('')}</select></div>
+          <select id="beRep" aria-label="Répétitions"><option value="">Ne pas changer</option><option value="def" ${b.rep === 'def' ? 'selected' : ''}>Par défaut</option>${REP_CHOICES.map(x => `<option value="${x}" ${b.rep === String(x) ? 'selected' : ''}>${x === 0 ? 'Aucune' : x + ' fois'}</option>`).join('')}</select></div>
       </div>
       ${fadeControlsHTML('beFade', 'beMax', b.fade, b.max, 'bulk')}
     </div>
@@ -1492,9 +1519,9 @@ function renderBulk() {
 
     <label class="f">Photos à ajouter</label>
     <div class="photos">
-      ${b.addPhotos.map((p, i) => `<div class="ph"><img src="${p}" alt=""><button class="x" data-be-delph="${i}">✕</button></div>`).join('')}
+      ${b.addPhotos.map((p, i) => `<div class="ph"><img src="${p}" alt=""><button class="x" data-be-delph="${i}"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button></div>`).join('')}
       <button class="add" data-be="photo">+</button>
-      <button class="add lib" data-be="library">📚<small>Mes photos</small></button>
+      <button class="add lib" data-be="library"><svg class="i" aria-hidden="true"><use href="#i-photos"/></svg><small>Mes photos</small></button>
     </div>
     <input type="file" id="bePhotoInput" accept="image/*" multiple hidden>
     <label class="custom-color"><input type="checkbox" id="beClearPh" ${b.clearPhotos ? 'checked' : ''} style="width:20px;height:20px"> Retirer d’abord les photos existantes</label>
@@ -1657,15 +1684,37 @@ function wheelCommit(wheel) {
     }
   }
 }
+/** Valeur affichée au centre du rouleau en ce moment, même s'il tourne encore. */
+function wheelNow(col) { const n = Number(col.dataset.n); return ((Math.round(col.scrollTop / W_ITEM) % n) + n) % n; }
+/** Fixe tout de suite les rouleaux en mouvement (avant de traiter un appui sur un bouton). */
+function wheelFlush() {
+  for (const wheel of $$('.wheel')) {
+    let moved = false;
+    for (const col of $$('.wcol[data-moving]', wheel)) {
+      delete col.dataset.moving;
+      if (!col.clientHeight) continue;
+      col.dataset.sel = col.dataset.goal !== undefined ? col.dataset.goal : wheelNow(col); moved = true;
+    }
+    if (moved) wheelCommit(wheel);
+  }
+}
+document.addEventListener('click', e => { if (!e.target.closest('.wheel')) wheelFlush(); }, true);
 function wheelInit(wheel) {
   wheel.dataset.init = '1';
   for (const col of $$('.wcol', wheel)) {
     const n = Number(col.dataset.n);
     wheelPlace(col, Number(col.dataset.sel) || 0, false);
     let t = null;
+    const touched = () => { delete col.dataset.goal; };
+    col.addEventListener('touchstart', touched, { passive: true });
+    col.addEventListener('wheel', touched, { passive: true });
     col.addEventListener('scroll', () => {
+      col.dataset.moving = '1';
       clearTimeout(t);
       t = setTimeout(() => {
+        // rouleau remplacé ou masqué entre-temps : sa position ne veut plus rien dire (il vaudrait 00)
+        if (!col.isConnected || !col.clientHeight) return;
+        delete col.dataset.moving; delete col.dataset.goal;
         const idx = Math.round(col.scrollTop / W_ITEM);
         const v = ((idx % n) + n) % n;
         if (idx < n || idx >= (W_COPIES - 1) * n || Math.abs(col.scrollTop - idx * W_ITEM) > 2) wheelPlace(col, v, false);
@@ -1679,7 +1728,7 @@ function wheelInit(wheel) {
     }, { passive: true });
     col.addEventListener('click', e => {
       const it = e.target.closest('.witem');
-      if (it) col.scrollTo({ top: Number(it.dataset.i) * W_ITEM, behavior: 'smooth' });
+      if (it) { col.dataset.goal = Number(it.dataset.i) % n; col.dataset.moving = '1'; col.scrollTo({ top: Number(it.dataset.i) * W_ITEM, behavior: 'smooth' }); }
     });
   }
 }
@@ -1689,50 +1738,104 @@ function wheelSet(id, val) {
   const w = document.querySelector(`.wheel[data-for="${id}"]`); if (!w) return;
   const [h, m] = val.split(':').map(Number);
   const cols = $$('.wcol', w);
+  cols[0].dataset.goal = h; cols[1].dataset.goal = m;
   wheelPlace(cols[0], h, true); wheelPlace(cols[1], m, true);
 }
 new MutationObserver(() => { $$('.wheel:not([data-init])').forEach(wheelInit); })
   .observe(document.documentElement, { childList: true, subtree: true });
 
 /* ---------- Mise à jour intégrée ---------- */
+/* L'interface se met à jour sans réinstaller l'APK (paquet web publié sur GitHub). Un nouvel APK n'est demandé
+   que si docs/version.json l'exige : « natif » = numéro de build Android minimal. */
 const RELEASES_API = 'https://api.github.com/repos/ChrisSorbadere/alarmes/releases/latest';
+const VERSION_URL = 'https://raw.githubusercontent.com/ChrisSorbadere/alarmes/main/docs/version.json';
+const newer = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+async function getJson(url) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 20000);
+  try {
+    const r = await fetch(url, { cache: 'no-store', signal: c.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+let checking = false, lastAuto = 0;
 async function checkUpdate(force) {
-  if (!Native) return null;
+  if (!Native || checking) return S.update || null;
+  if (!force && (!navigator.onLine || Date.now() - lastAuto < 3600000)) return S.update || null;
+  checking = true; lastAuto = Date.now();
   try {
     if (!S.build) { const info = await Native.appInfo(); S.build = Number(info.versionCode) || 0; }
-    const last = Number(S.settings.lastUpdateCheck || 0);
-    if (!force && Date.now() - last < 6 * 3600000) return S.update || null;
-    const r = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const rel = await r.json();
-    const m = String(rel.tag_name || '').match(/^v?([\d.]+)-b(\d+)$/);
-    const asset = (rel.assets || []).find(a => /\.apk$/i.test(a.name));
-    S.lastUpdateCheck = Date.now();
-    S.settings.lastUpdateCheck = S.lastUpdateCheck;
+    const pub = await getJson(VERSION_URL);
+    let u = null;
+    if (S.build < (Number(pub.natif) || 0)) {
+      const rel = await getJson(RELEASES_API), m = String(rel.tag_name || '').match(/^v?([\d.]+)-b(\d+)$/);
+      const asset = (rel.assets || []).find(a => /\.apk$/i.test(a.name));
+      if (m && asset && Number(m[2]) > S.build) u = { type: 'apk', version: m[1], url: asset.browser_download_url, name: asset.name };
+    } else if (newer(pub.version, VERSION)) {
+      u = { type: 'web', version: String(pub.version), url: `https://github.com/ChrisSorbadere/alarmes/releases/download/web-v${pub.version}/alarmes-web-${pub.version}.zip` };
+    }
+    S.update = u; S.lastUpdateCheck = Date.now(); S.settings.lastUpdateCheck = S.lastUpdateCheck;
     await DB.set('settings', S.settings);
-    S.update = (m && asset && Number(m[2]) > S.build) ? { version: m[1], build: Number(m[2]), url: asset.browser_download_url, name: asset.name } : null;
-    return S.update;
   } catch (e) {
-    if (force) toast('Vérification impossible : ' + (e.message || e));
-    return S.update || null;
+    if (force) toast(navigator.onLine ? 'Vérification impossible : ' + (e.message || e) : 'Pas de connexion : réessaie quand tu seras en ligne', 4000);
+    S.checkFailed = true;
+    checking = false; return S.update || null;
   }
+  S.checkFailed = false; checking = false;
+  return S.update;
+}
+/** Télécharge le paquet web et le prépare pour le prochain démarrage. */
+async function prepareWeb(u) {
+  if (u.ready) return;
+  try { await LiveUpdate.downloadBundle({ url: u.url, bundleId: u.version }); }
+  catch (e) { if (!/exist/i.test(String(e && e.message))) throw e; }
+  await LiveUpdate.setNextBundle({ bundleId: u.version });
+  u.ready = true;
+}
+/* Au démarrage et à chaque retour (une fois par heure) : appliquée aussitôt si rien n'a été touché, sinon bandeau. */
+let touched = false;
+['pointerdown', 'keydown', 'wheel'].forEach(t => addEventListener(t, () => { touched = true; }, { capture: true, passive: true }));
+function updateBanner() {
+  let b = $('#majBar');
+  if (!S.update) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('button'); b.id = 'majBar'; b.className = 'majbar'; b.onclick = installUpdate; document.body.appendChild(b); }
+  const web = S.update.type === 'web';
+  b.innerHTML = `<span>Version ${esc(S.update.version)} ${web ? 'prête' : 'à installer'}</span><b>${web ? 'Redémarrer' : 'Installer'}</b>`;
+}
+async function autoUpdate(force) {
+  if (force) lastAuto = 0;
+  const u = await checkUpdate(false);
+  if (!u) { updateBanner(); return; }
+  if (u.type === 'web') {
+    try { await prepareWeb(u); } catch (e) { return; }
+    if (!touched && $('#sheet').hidden) { toast(`Mise à jour vers la version ${u.version}…`); setTimeout(() => LiveUpdate.reload(), 900); return; }
+  }
+  updateBanner();
 }
 let updating = false;
 async function installUpdate() {
   if (!Native || updating) return;
   const u = S.update || await checkUpdate(true);
-  if (!u) { toast('Tu as la dernière version'); return; }
+  if (!u) { if (!S.checkFailed) toast('Tu as la dernière version'); return; }
+  if (ED && !leaveEditor()) return;
   updating = true;
-  toast(`Téléchargement de la version ${u.version}…`, 60000);
-  const h = await Native.addListener('updateProgress', p => { if (p.percent >= 0) toast(`Téléchargement : ${p.percent} %`, 60000); });
+  let h = null;
   try {
+    if (u.type === 'web') {
+      toast(`Téléchargement de la version ${u.version}…`, 60000);
+      await prepareWeb(u); LiveUpdate.reload(); return;
+    }
+    if (!confirm(`La version ${u.version} change la partie Android : il faut installer un nouvel APK.\n\nUne sauvegarde va être enregistrée dans Téléchargements › Alarmes. Ne désinstalle pas l’appli : cela effacerait tes alarmes.`)) return;
+    await autoBackup(true);
+    toast(`Téléchargement de la version ${u.version}…`, 60000);
+    h = await Native.addListener('updateProgress', p => { if (p.percent >= 0) toast(`Téléchargement : ${p.percent} %`, 60000); });
     await Native.downloadAndInstall({ url: u.url, name: u.name });
     toast('Touche « Mettre à jour » dans la fenêtre d’Android', 5000);
   } catch (e) {
-    toast(e.code === 'NEED_PERMISSION' ? 'Autorise « Installer des applis inconnues » pour Alarmes, reviens et touche à nouveau Mettre à jour' : (e.message || String(e)), 7000);
+    toast(e.code === 'NEED_PERMISSION' ? 'Autorise « Installer des applis inconnues » pour Alarmes, reviens et touche à nouveau Installer' : 'Mise à jour impossible : ' + (e.message || String(e)), 7000);
   } finally {
     updating = false;
-    try { h.remove(); } catch (e) { /* ignore */ }
+    try { if (h) h.remove(); } catch (e) { /* ignore */ }
   }
 }
 
@@ -1787,10 +1890,10 @@ async function importCalFile(file, replaceId) {
     const map = autoMap(rows[hr] || []);
     const col = map.date !== undefined ? map.date : 0;
     const sy = defaultSchoolYear();
-    const days = [], times = {};
+    const days = [], times = {}, bad = [];
     for (const r of rows.slice(hr + 1)) {
       const dt = parseDateCell(r[col], mo => (mo >= 8 ? sy : sy + 1));
-      if (!dt) continue;
+      if (!dt) { if (cellText(r[col])) bad.push(cellText(r[col])); continue; }
       const ds = `${dt.y}-${pad(dt.m)}-${pad(dt.d)}`;
       days.push(ds);
       const t = map.time !== undefined ? parseTimeCell(r[map.time]) : null;
@@ -1809,14 +1912,14 @@ async function importCalFile(file, replaceId) {
       S.cals.push(c);
     }
     await saveCals();
-    toast(`« ${c.name} » : ${c.days.length} jours${hasTimes ? ' avec les horaires des cours' : ''}`, 3500);
+    toast(`« ${c.name} » : ${c.days.length} jours${hasTimes ? ' avec les horaires des cours' : ''}${bad.length ? ` · ${bad.length} date(s) illisible(s), ex. « ${bad[0].slice(0, 20)} »` : ''}`, bad.length ? 7000 : 3500);
     return true;
   } catch (e) { toast('Fichier illisible : ' + (e.message || e), 4000); return false; }
 }
 function relPanelHTML(sc) {
   const withT = calsWithTimes(sc);
   if (!withT.length) {
-    return sc.rel ? '' : `<p class="note" style="margin-top:10px">💡 Pour sonner <b>avant tes cours</b> (heure qui change selon le jour), enregistre ton calendrier <b>avec les horaires</b> (fichier des séances : colonnes Date + Créneau) dans Réglages › Calendriers.</p>`;
+    return sc.rel ? '' : `<p class="note" style="margin-top:10px"><svg class="i" aria-hidden="true"><use href="#i-bulb"/></svg>Pour sonner <b>avant tes cours</b> (heure qui change selon le jour), enregistre ton calendrier <b>avec les horaires</b> (fichier des séances : colonnes Date + Créneau) dans Réglages › Calendriers.</p>`;
   }
   const rel = sc.rel;
   return `
@@ -1851,7 +1954,7 @@ function weeklyPanelHTML(sc) {
     </div>
     <div class="schoolbox ${sc.schoolOnly ? 'on' : ''}">
       <button class="schoolhead" data-school="${has ? 'toggle' : 'none'}">
-        <span class="sico">🗓️</span>
+        <span class="sico"><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg></span>
         <span class="stxt"><b>Seulement les jours du calendrier</b><small>${has ? esc(calNames(sc)) : 'Aucun calendrier enregistré'}</small></span>
         ${has ? `<span class="switch"><input type="checkbox" ${sc.schoolOnly ? 'checked' : ''} tabindex="-1"><span></span></span>` : ''}
       </button>
@@ -1877,7 +1980,7 @@ function openPhotoPicker(onPick) {
   const chosen = new Set();
   const draw = () => {
     const lib = S.library || [];
-    pk.innerHTML = `<div class="sheet-head"><button data-pp="close">✕</button><h3>Mes photos</h3>
+    pk.innerHTML = `<div class="sheet-head"><button data-pp="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3>Mes photos</h3>
         <button class="save" data-pp="ok" ${chosen.size ? '' : 'disabled'}>Ajouter${chosen.size ? ' (' + chosen.size + ')' : ''}</button></div>
       <div class="sheet-body">
         ${lib.length ? `<p class="note">Touche les photos à joindre à l’alarme.</p>
@@ -1927,12 +2030,12 @@ function openQuick() {
   n.setMinutes(m, 0, 0);
   S.quick = { time: fmtTime(n), level: 'normal' };
   q.innerHTML = `<div class="qsheet">
-      <div class="qhead"><b>⚡ Alarme rapide</b><button class="btn small" data-q="close">✕</button></div>
+      <div class="qhead"><b><svg class="i" aria-hidden="true"><use href="#i-bolt"/></svg>Alarme rapide</b><button class="btn small" data-q="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button></div>
       ${wheelTimeHTML('qTime', S.quick.time)}
       <div class="note qwhen" id="qWhen"></div>
       <div class="chips qin">${QUICK_IN.map(mn => `<button class="chip" data-qin="${mn}">${mn < 60 ? 'dans ' + mn + ' min' : 'dans ' + mn / 60 + ' h'}</button>`).join('')}</div>
       <input type="text" id="qTitle" placeholder="Raison (facultatif)" autocomplete="off">
-      <div class="levels" style="margin-top:10px">${LEVELS.map(l => `<button data-qlevel="${l.id}" class="${l.id === 'normal' ? 'on' : ''}" style="--c:${l.color}">${l.label}</button>`).join('')}</div>
+      <div class="levels" style="margin-top:10px">${LEVELS.map(l => `<button data-qlevel="${l.id}" class="${l.id === 'normal' ? 'on' : ''}" style="--c:${cssLevel(l.id)}">${l.label}</button>`).join('')}</div>
       <div class="btns">
         <button class="btn" data-q="more">Plus d’options…</button>
         <button class="btn primary" data-q="ok">Créer</button>
@@ -1982,6 +2085,7 @@ async function quickClick(e) {
     openEditor(null);
     Object.assign(ED, { time: a.time, title: a.title, level: a.level, schedule: a.schedule });
     ED._calMonth = new Date(parseYmd(a.schedule.dates[0]).getFullYear(), parseYmd(a.schedule.dates[0]).getMonth(), 1);
+    ED._autoDay = false;
     renderEditor();
   }
 }
@@ -2014,9 +2118,9 @@ function timerCardHTML(t) {
       <div class="tbar"><i data-tbar="${t.id}" style="width:${pct}%"></i></div>
       <div class="tend note" data-tend="${t.id}">${done ? 'Terminé à ' + fmtTime(new Date(t.endAt)) : t.endAt ? 'Fin à ' + fmtTime(new Date(t.endAt)) : 'En pause'}</div>
       <div class="btns">
-        ${done ? `<button class="btn" data-t="restart">↻ Relancer</button><button class="btn primary" data-t="dismiss">OK</button>` : `
+        ${done ? `<button class="btn" data-t="restart"><svg class="i" aria-hidden="true"><use href="#i-rep"/></svg>Relancer</button><button class="btn primary" data-t="dismiss">OK</button>` : `
         <button class="btn" data-t="plus">+1 min</button>
-        <button class="btn" data-t="${t.endAt ? 'pause' : 'resume'}">${t.endAt ? '⏸ Pause' : '▶ Reprendre'}</button>
+        <button class="btn" data-t="${t.endAt ? 'pause' : 'resume'}">${t.endAt ? '<svg class="i" aria-hidden="true"><use href="#i-pause"/></svg>Pause' : '<svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Reprendre'}</button>
         <button class="btn danger" data-t="cancel">Annuler</button>`}
       </div>
     </div>`;
@@ -2032,7 +2136,7 @@ function renderTimers(v) {
       <div class="chips">${TIMER_PRESETS.map(mn => `<button class="chip" data-tp="${mn}">${mn < 60 ? mn + ' min' : Math.floor(mn / 60) + ' h' + (mn % 60 ? ' ' + (mn % 60) : '')}</button>`).join('')}</div>
       ${wheelHMSHTML(['tH', 'tM', 'tS'], [tm.h, tm.m, tm.s])}
       <input type="text" id="tLabel" placeholder="Nom (facultatif) : pâtes, lessive, pause…" value="${esc(tm.label)}" style="margin-top:10px" autocomplete="off">
-      <div class="btns"><button class="btn primary" data-t="start">▶ Démarrer</button></div>
+      <div class="btns"><button class="btn primary" data-t="start"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Démarrer</button></div>
       <p class="note">Le compte à rebours sonne comme une alarme, même téléphone verrouillé ou appli fermée (son et durée de sonnerie par défaut).</p>
     </div>`;
 }
@@ -2121,7 +2225,7 @@ function calendarHTML(month, dayAttrs) {
     if (i === 34 && d.getMonth() !== month.getMonth()) break;
   }
   return `<div class="cal">
-    <div class="cal-head"><button data-cal="-1">‹</button><b>${MOIS[month.getMonth()]} ${month.getFullYear()}</b><button data-cal="1">›</button></div>
+    <div class="cal-head"><button data-cal="-1" aria-label="Mois précédent">‹</button><b>${MOIS[month.getMonth()]} ${month.getFullYear()}</b><button data-cal="1" aria-label="Mois suivant">›</button></div>
     <div class="cal-grid">${cells}</div></div>`;
 }
 
@@ -2140,7 +2244,7 @@ function renderCalendarTab(v) {
   const cal = calendarHTML(m, (d, s) => {
     const list = byDay[s] || [];
     if (!list.length) return { cls: s === S.calSel ? 'sel' : '' };
-    const dots = list.slice(0, 4).map(x => `<i style="--c:${colorOf(x.a)}"></i>`).join('');
+    const dots = list.slice(0, 4).map(x => `<i style="--c:${cssColor(x.a)}"></i>`).join('');
     return { cls: s === S.calSel ? 'sel' : '', inner: `<span class="dots">${dots}</span>` };
   });
   const sel = (byDay[S.calSel] || []).sort((x, y) => x.d - y.d);
@@ -2323,7 +2427,7 @@ function renderCommand() {
     const until = q.to || addDays(today0(), 6);
     c.pauseUntil = until;
     body = `<div class="card note">Mettre <b>toutes les alarmes</b> en pause jusqu’au <b>${fmtShort(until)}</b> inclus. Elles reprendront ensuite toutes seules.</div>
-      <div class="btns"><button class="btn primary" data-cmd="apply">⏸ Mettre en pause</button></div>`;
+      <div class="btns"><button class="btn primary" data-cmd="apply"><svg class="i" aria-hidden="true"><use href="#i-pause"/></svg>Mettre en pause</button></div>`;
   } else if (q) {
     const list = cmdAlarmsFor(q);
     const whole = (q.verb === 'off' || q.verb === 'on' || q.verb === 'del' || q.verb === 'later' || q.verb === 'earlier') && !q.dated;
@@ -2333,7 +2437,7 @@ function renderCommand() {
       c.list = list; c.pick = c.pick || new Set(cmdPrecheck(q, list).map(a => a.id));
       list.sort((x, y) => (y.schedule.type !== 'dates') - (x.schedule.type !== 'dates') || (c.pick.has(y.id) - c.pick.has(x.id)));
       body = `<p class="note" style="margin-top:0"><b>${list.length}</b> alarme${list.length > 1 ? 's' : ''} trouvée${list.length > 1 ? 's' : ''} (${q.verb === 'del' ? 'toutes leurs dates' : 'en entier'}). <b>Vérifie les cases</b> avant de valider :</p>
-        <div class="cmdlist">${list.slice(0, 300).map(a => `<button class="cmditem ${c.pick.has(a.id) ? 'on' : ''}" data-cmda="${a.id}"><i>${c.pick.has(a.id) ? '✓' : ''}</i><span><b>${a.schedule.type !== 'dates' ? '↻ ' : ''}${esc(titleOf(a))}</b><small>${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}${a.enabled ? '' : ' · désactivée'}${a.schedule.type === 'dates' && !nextOcc({ ...a, enabled: true }) ? ' · passée' : ''}</small></span></button>`).join('')}</div>`;
+        <div class="cmdlist">${list.slice(0, 300).map(a => `<button class="cmditem ${c.pick.has(a.id) ? 'on' : ''}" data-cmda="${a.id}"><i>${c.pick.has(a.id) ? '✓' : ''}</i><span><b>${a.schedule.type !== 'dates' ? '<svg class="i" aria-hidden="true"><use href="#i-rep"/></svg>' : ''}${esc(titleOf(a))}</b><small>${esc(isRel(a) ? relLabel(a.schedule.rel) : a.time)} · ${esc(scheduleSummary(a))}${a.enabled ? '' : ' · désactivée'}${a.schedule.type === 'dates' && !nextOcc({ ...a, enabled: true }) ? ' · passée' : ''}</small></span></button>`).join('')}</div>`;
       if (q.verb === 'later' || q.verb === 'earlier') body += q.shift ? '' : '<p class="note">Précise la durée, ex. « décale Dossiers casier de 15 min ».</p>';
       body += `<div class="btns"><button class="btn ${q.verb === 'del' ? 'danger' : 'primary'}" data-cmd="apply" ${c.pick.size && (q.shift || !/later|earlier/.test(q.verb)) ? '' : 'disabled'}>${CMD_LABEL[q.verb]} ${c.pick.size} alarme${c.pick.size > 1 ? 's' : ''}</button></div>`;
     } else {
@@ -2353,7 +2457,7 @@ function renderCommand() {
     }
   }
   $('#sheet').innerHTML = `
-  <div class="sheet-head"><button data-cmd="close">✕</button><h3>✍️ Commande</h3><span></span></div>
+  <div class="sheet-head"><button data-cmd="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3><svg class="i" aria-hidden="true"><use href="#i-pen"/></svg>Commande</h3><span></span></div>
   <div class="sheet-body">
     <div class="nlbox" style="margin-top:0"><input type="text" id="cmdText" value="${esc(c.text)}" placeholder="Ex. « supprime les Dossiers casier du mercredi »" autocomplete="off" enterkeyhint="go"><button class="btn small primary" data-cmd="go">OK</button></div>
     ${q ? `<div class="cmdsum">${esc(cmdSummary(q))}</div>` : `<p class="note">Écris ou dicte (micro du clavier) une phrase. L’appli te montre toujours ce qu’elle a compris <b>avant</b> d’agir, et tout ce qui est supprimé va dans la corbeille.</p>
@@ -2389,6 +2493,7 @@ function cmdGo() {
       if (r.title) ED.title = r.title;
       if (r.time) ED.time = r.time;
       if (r.schedule) ED.schedule = r.schedule;
+      ED._autoDay = false;
       renderEditor();
       toast('Nouvelle alarme préremplie : vérifie puis Enregistrer', 4000);
     }, 50);
@@ -2415,11 +2520,12 @@ function cmdDropDay(a, ds) {
 async function cmdApply() {
   const c = CMD, q = c.q;
   const done = async (msg) => { closeSheet(); await saveAlarms(); render(); toast(msg, 4500); };
-  if (q.verb === 'resume') { delete S.settings.pause; await saveSettings(); logAction('commande : pause arrêtée'); closeSheet(); render(); toast('Pause arrêtée : les alarmes sonnent à nouveau'); return; }
+  if (q.verb === 'resume') { stopPause(); await saveSettings(); logAction('commande : pause arrêtée'); closeSheet(); render(); toast('Pause arrêtée : les alarmes sonnent à nouveau'); return; }
   if (q.verb === 'pause' && !q.words && !q.imported) {
+    stopPause();
     S.settings.pause = { from: ymd(today0()), until: ymd(c.pauseUntil), scopes: [{ kind: 'all' }] };
     await saveSettings(); logAction('commande : PAUSE ' + pauseLabel(S.settings.pause)); closeSheet(); render();
-    toast('⏸ En pause : ' + pauseLabel(S.settings.pause), 4000); return;
+    toast('En pause : ' + pauseLabel(S.settings.pause), 4000); return;
   }
   const snapA = clone(S.alarms), snapSkip = clone(S.skip);
   if (c.whole) {
@@ -2446,7 +2552,7 @@ async function cmdApply() {
     if (q.verb === 'del' && hits.length > 20 && !confirm(`Supprimer ${hits.length} sonneries ?`)) return;
     const removed = [];
     if (q.verb === 'on') {
-      for (const h of hits) { h.a.enabled = true; const sc = h.a.schedule; if (sc.except) sc.except = sc.except.filter(x => x !== h.ds); }
+      for (const h of hits) { h.a.enabled = true; h.a.updatedAt = Date.now(); const sc = h.a.schedule; if (sc.except) sc.except = sc.except.filter(x => x !== h.ds); }
     } else if (q.verb === 'later' || q.verb === 'earlier') {
       // chaque sonnerie déplacée devient une alarme « date choisie » à la nouvelle heure
       const byA = new Map();
@@ -2522,6 +2628,7 @@ function parseNatural(text, now = new Date()) {
     else if ((m = cut(/\b(?:le\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/))) {
       let y = m[3] ? Number(m[3]) : now.getFullYear(); if (y < 100) y += 2000;
       let d = new Date(y, Number(m[2]) - 1, Number(m[1]));
+      if (d.getDate() !== Number(m[1])) return null; // 31/02
       if (!m[3] && d < today0()) d = new Date(y + 1, Number(m[2]) - 1, Number(m[1]));
       date = ymd(d);
     } else if ((m = cut(new RegExp('\\b(?:le\\s+)?(\\d{1,2})(?:er)?\\s+(janv\\w*|f[ée]vr\\w*|mars|avr\\w*|mai|juin|juil\\w*|ao[uû]t|sept\\w*|oct\\w*|nov\\w*|d[ée]c\\w*)\\b', 'i')))) {
@@ -2558,7 +2665,7 @@ let ED = null; // alarme en cours d'édition
 
 function blankAlarm(dateStr) {
   const sc = newSchedule('dates');
-  sc.dates = [dateStr || ymd(today0())];
+  sc.dates = [dateStr || ymd(quickDate(S.settings.defaultTime || '07:30'))]; // heure déjà passée aujourd'hui : demain
   return {
     id: uid(), title: '', description: '', time: S.settings.defaultTime || '07:30',
     level: 'normal', color: '', customColor: false, mode: 'alarm', enabled: true,
@@ -2570,13 +2677,23 @@ function openEditor(id, dateStr) {
   const existing = S.alarms.find(a => a.id === id);
   ED = existing ? clone(existing) : blankAlarm(dateStr);
   ED._isNew = !existing;
+  ED._autoDay = !existing && !dateStr; // jour non choisi : il suit l'heure (aujourd'hui ou demain)
   ED._calMonth = (() => {
     const n = nextOcc(ED) || (ED.schedule.dates[0] ? parseYmd(ED.schedule.dates[0]) : today0());
     return new Date(n.getFullYear(), n.getMonth(), 1);
   })();
   renderEditor();
   showSheet();
+  readEditorFields(); ED._ref = edSnapshot();
 }
+/** Contenu de l'alarme en cours d'édition, pour savoir si quelque chose a changé. */
+function edSnapshot() { const { _isNew, _calMonth, _autoDay, _ref, ...a } = ED; return JSON.stringify(a); }
+function edDirty() {
+  if (!ED) return false;
+  if ($('#edTitle')) readEditorFields();
+  return !!ED._ref && edSnapshot() !== ED._ref;
+}
+const leaveEditor = () => !edDirty() || confirm('Abandonner cette alarme ? Ce que tu as saisi ou changé sera perdu.');
 
 function showSheet() {
   const s = $('#sheet');
@@ -2594,7 +2711,7 @@ function closeSheet(fromPop) {
 
 function editorCalendar() {
   const sc = ED.schedule;
-  const c = colorOf(ED);
+  const c = cssColor(ED);
   return calendarHTML(ED._calMonth, (d, s) => {
     let cls = '';
     if (sc.type === 'dates') { if (sc.dates.includes(s)) cls = 'hit'; }
@@ -2617,16 +2734,16 @@ function renderEditor() {
   const s = $('#sheet');
   s.innerHTML = `
   <div class="sheet-head">
-    <button data-ed="close">✕</button>
+    <button data-ed="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
     <h3>${a._isNew ? 'Nouvelle alarme' : 'Modifier'}</h3>
     <button class="save" data-ed="save">Enregistrer</button>
   </div>
   <div class="sheet-body">
-    ${a._isNew ? `<button class="quickswitch" data-ed="quick">⚡ <b>Alarme rapide</b><span>aujourd’hui, en deux touchers</span></button>
+    ${a._isNew ? `<button class="quickswitch" data-ed="quick"><svg class="i" aria-hidden="true"><use href="#i-bolt"/></svg><b>Alarme rapide</b><span>aujourd’hui, en deux touchers</span></button>
     <div class="nlbox"><input type="text" id="edNl" placeholder="En une phrase : « mardi 8h rendre les copies 5B »" autocomplete="off" enterkeyhint="done"><button class="btn small primary" data-ed="nl">Remplir</button></div>
     <div class="tpls"><div class="note" style="margin:0 0 6px">Modèles (l’appli remplit tout, tu n’as plus qu’à vérifier) :</div>
-      <button class="chip" data-tpl="lever">🌅 Se lever les jours de travail</button>
-      <button class="chip" data-tpl="cours">🏫 Avant mes cours</button></div>` : ''}
+      <button class="chip" data-tpl="lever"><svg class="i" aria-hidden="true"><use href="#i-sun"/></svg>Se lever les jours de travail</button>
+      <button class="chip" data-tpl="cours"><svg class="i" aria-hidden="true"><use href="#i-school"/></svg>Avant mes cours</button></div>` : ''}
     <label class="f">Titre</label>
     <input type="text" id="edTitle" value="${esc(a.title)}" placeholder="Ex. : rendre les copies de 5B">
 
@@ -2634,9 +2751,9 @@ function renderEditor() {
     <textarea id="edDesc" placeholder="Tout ce que tu veux te rappeler…">${esc(a.description)}</textarea>
 
     <label class="f">Heure${a.event ? ' (suit l’événement lié)' : ''}</label>
-    ${isRel(a) ? `<div class="card note relbadge">⏱ <b>${esc(relLabel(a.schedule.rel))}</b> — réglé plus bas, dans « Seulement les jours du calendrier ».</div>` : wheelTimeHTML('edTime', a.time, !!a.event)}
+    ${isRel(a) ? `<div class="card note relbadge"><svg class="i" aria-hidden="true"><use href="#i-timer"/></svg><b>${esc(relLabel(a.schedule.rel))}</b> — réglé plus bas, dans « Seulement les jours du calendrier ».</div>` : wheelTimeHTML('edTime', a.time, !!a.event)}
     <label class="f">Type</label>
-    <select id="edMode">
+    <select id="edMode" aria-label="Type">
       <option value="alarm" ${a.mode !== 'notif' ? 'selected' : ''}>Sonnerie d'alarme</option>
       <option value="notif" ${a.mode === 'notif' ? 'selected' : ''}>Rappel discret</option>
     </select>
@@ -2644,7 +2761,7 @@ function renderEditor() {
     ${a.mode !== 'notif' ? editorRingHTML(a) : ''}
 
     <label class="f">Urgence (couleur)</label>
-    <div class="levels">${LEVELS.map(l => `<button data-level="${l.id}" class="${lvl === l.id ? 'on' : ''}" style="--c:${l.color}">${l.label}</button>`).join('')}</div>
+    <div class="levels">${LEVELS.map(l => `<button data-level="${l.id}" class="${lvl === l.id ? 'on' : ''}" style="--c:${cssLevel(l.id)}">${l.label}</button>`).join('')}</div>
     <label class="custom-color"><input type="color" id="edColor" value="${colorOf(a)}"> Autre couleur${a.customColor ? ' (choisie)' : ''}</label>
 
     ${editorEventHTML(a)}
@@ -2668,15 +2785,15 @@ function renderEditor() {
 
     <label class="f">Photos</label>
     <div class="photos">
-      ${a.photos.map((p, i) => `<div class="ph"><img src="${p}" alt=""><button class="x" data-delphoto="${i}">✕</button>${inLibrary(p) ? '<span class="star on" title="Dans Mes photos">★</span>' : `<button class="star" data-ed="savelib" data-i="${i}" title="Enregistrer dans Mes photos">☆</button>`}</div>`).join('')}
+      ${a.photos.map((p, i) => `<div class="ph"><img src="${p}" alt=""><button class="x" data-delphoto="${i}"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>${inLibrary(p) ? '<span class="star on" title="Dans Mes photos">★</span>' : `<button class="star" data-ed="savelib" data-i="${i}" title="Enregistrer dans Mes photos">☆</button>`}</div>`).join('')}
       <button class="add" data-ed="photo" title="Depuis le téléphone">+</button>
-      <button class="add lib" data-ed="library">📚<small>Mes photos</small></button>
+      <button class="add lib" data-ed="library"><svg class="i" aria-hidden="true"><use href="#i-photos"/></svg><small>Mes photos</small></button>
     </div>
     <input type="file" id="edPhotoInput" accept="image/*" multiple hidden>
     <p class="note">☆ = garder la photo dans « Mes photos » pour la réutiliser.</p>
 
     <label class="f">Contact</label>
-    ${a.contact ? `<div class="attach"><span>👤</span><div class="t"><b>${esc(a.contact.name || 'Contact')}</b><small>${esc([a.contact.phone, a.contact.email].filter(Boolean).join(' · '))}</small></div><button class="btn small" data-ed="delcontact">Retirer</button></div>` : ''}
+    ${a.contact ? `<div class="attach"><span><svg class="i" aria-hidden="true"><use href="#i-user"/></svg></span><div class="t"><b>${esc(a.contact.name || 'Contact')}</b><small>${esc([a.contact.phone, a.contact.email].filter(Boolean).join(' · '))}</small></div><button class="btn small" data-ed="delcontact">Retirer</button></div>` : ''}
     <div class="btns" style="margin-top:0">
       ${isNative ? `<button class="btn small" data-ed="pickcontact">Choisir dans le répertoire</button>` : ''}
       <button class="btn small" data-ed="manualcontact">${a.contact ? 'Modifier' : 'Saisir'} à la main</button>
@@ -2692,12 +2809,12 @@ function renderEditor() {
     <input type="text" id="plLabel" placeholder="Nom du lieu ou adresse (ex. : salle 216, 12 calle Alfonso I)" value="${esc(a.place?.label || '')}">
     <input type="url" id="plUrl" placeholder="Lien Google Maps (facultatif, à coller)" style="margin-top:8px" value="${esc(a.place?.url || '')}">
     <div class="btns">
-      <button class="btn small" data-ed="here">📍 Ma position actuelle</button>
+      <button class="btn small" data-ed="here"><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg>Ma position actuelle</button>
       <button class="btn small" data-ed="searchmap">Chercher sur Maps</button>
     </div>
 
     <div class="btns" style="margin-top:28px">
-      ${isNative ? `<button class="btn" data-ed="test">🔔 Tester (5 s)</button>` : ''}
+      ${isNative ? `<button class="btn" data-ed="test"><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg>Tester (5 s)</button>` : ''}
       ${!a._isNew ? `<button class="btn" data-ed="dup">Dupliquer</button>` : ''}
     </div>
     ${!a._isNew ? `<div class="btns"><button class="btn danger" data-ed="delete">Supprimer l'alarme</button></div>` : ''}
@@ -2712,8 +2829,8 @@ function editorRingHTML(a) {
   const own = !!r.sound;
   return `<div class="card" style="margin-top:14px">
       <b>Sonnerie</b>
-      <div class="attach" style="margin-top:8px"><span>🎵</span><div class="t"><b>${esc(soundName(r.sound || d.sound))}</b><small>${own ? 'son propre à cette alarme' : 'son par défaut (Réglages)'}</small></div>
-        ${isNative ? `<button class="btn small" data-ed="preview">▶</button>` : ''}</div>
+      <div class="attach" style="margin-top:8px"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(soundName(r.sound || d.sound))}</b><small>${own ? 'son propre à cette alarme' : 'son par défaut (Réglages)'}</small></div>
+        ${isNative ? `<button class="btn small" data-ed="preview"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>` : ''}</div>
       ${isNative ? `<div class="btns" style="margin-top:0">
         <button class="btn small" data-ed="sysSound">Sons du téléphone</button>
         <button class="btn small" data-ed="fileSound">Fichier audio</button>
@@ -2721,9 +2838,9 @@ function editorRingHTML(a) {
       </div>` : '<p class="note">Choix du son : dans l’appli Android.</p>'}
       <div class="row">
         <div><label class="f">Durée de sonnerie</label>
-          <select id="edDur"><option value="">Par défaut (${d.durationMin} min)</option>${DUR_CHOICES.map(n => `<option value="${n}" ${r.durationMin === n ? 'selected' : ''}>${n} min</option>`).join('')}</select></div>
+          <select id="edDur" aria-label="Durée de sonnerie"><option value="">Par défaut (${d.durationMin} min)</option>${DUR_CHOICES.map(n => `<option value="${n}" ${r.durationMin === n ? 'selected' : ''}>${n} min</option>`).join('')}</select></div>
         <div><label class="f">Répétitions</label>
-          <select id="edRep"><option value="">Par défaut (${repLabel(d.repeats)})</option>${REP_CHOICES.map(n => `<option value="${n}" ${r.repeats === n ? 'selected' : ''}>${n === 0 ? 'Aucune' : n + ' fois'}</option>`).join('')}</select></div>
+          <select id="edRep" aria-label="Répétitions"><option value="">Par défaut (${repLabel(d.repeats)})</option>${REP_CHOICES.map(n => `<option value="${n}" ${r.repeats === n ? 'selected' : ''}>${n === 0 ? 'Aucune' : n + ' fois'}</option>`).join('')}</select></div>
       </div>
       ${fadeControlsHTML('edFade', 'edMax', (r.fadeSec === 0 || r.fadeSec) ? r.fadeSec : '', (r.maxVol === true || r.maxVol === false) ? (r.maxVol ? '1' : '0') : '', 'edit')}
       <p class="note">Sans réponse, l’alarme s’arrête après la durée choisie, puis resonne ${S.settings.snoozeMin} min plus tard, autant de fois que prévu.</p>
@@ -2752,16 +2869,16 @@ function applyEventSchedule(a) {
 
 function editorEventHTML(a) {
   if (!a.event) {
-    return isNative ? `<div class="btns"><button class="btn" data-ed="linkEvent">📅 Lier à un événement de l’agenda</button></div>` : '';
+    return isNative ? `<div class="btns"><button class="btn" data-ed="linkEvent"><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg>Lier à un événement de l’agenda</button></div>` : '';
   }
   const ev = a.event;
   const ring = new Date(eventStart(ev).getTime() - (Number(a.eventOffset) || 0) * 60000);
   return `<div class="card" style="margin-top:14px;border-left:6px solid ${esc(ev.color || '#64748b')}">
-      <b>📅 ${esc(ev.title || 'Événement')}</b>
+      <b><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg>${esc(ev.title || 'Événement')}</b>
       <div class="note">${esc(eventLabel(ev))}${ev.calendar ? ' · ' + esc(ev.calendar) : ''}</div>
-      ${ev.missing ? '<div class="note" style="color:var(--danger)">⚠️ Événement introuvable dans l’agenda (supprimé ?).</div>' : ''}
+      ${ev.missing ? '<div class="note" style="color:var(--danger)"><svg class="i" aria-hidden="true"><use href="#i-alert"/></svg>Événement introuvable dans l’agenda (supprimé ?).</div>' : ''}
       <label class="f">Quand sonner</label>
-      <select id="edEvOffset">${EVENT_OFFSETS.map(([m, l]) => `<option value="${m}" ${Number(a.eventOffset) === m ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <select id="edEvOffset" aria-label="Quand sonner">${EVENT_OFFSETS.map(([m, l]) => `<option value="${m}" ${Number(a.eventOffset) === m ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <p class="note">Sonnera ${esc(relDay(ring))} à ${fmtTime(ring)}. Si tu déplaces l’événement dans ton agenda, l’alarme suit (à l’ouverture de l’appli).</p>
       <div class="btns" style="margin-top:0">
         <button class="btn small" data-ed="linkEvent">Changer</button>
@@ -2774,8 +2891,8 @@ function editorEventHTML(a) {
 async function openEventPicker(onPick) {
   let pk = $('#picker');
   if (!pk) { pk = document.createElement('div'); pk.id = 'picker'; pk.className = 'sheet picker'; document.body.appendChild(pk); }
-  pk.innerHTML = `<div class="sheet-head"><button data-pk="close">✕</button><h3>Choisir un événement</h3></div>
-    <div class="sheet-body"><input type="search" id="pkSearch" placeholder="🔍 Rechercher…" autocomplete="off"><div id="pkList" class="note" style="margin-top:12px">Lecture de l’agenda…</div></div>`;
+  pk.innerHTML = `<div class="sheet-head"><button data-pk="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button><h3>Choisir un événement</h3></div>
+    <div class="sheet-body"><input type="search" id="pkSearch" placeholder="Rechercher…" autocomplete="off"><div id="pkList" class="note" style="margin-top:12px">Lecture de l’agenda…</div></div>`;
   pk.hidden = false;
   let events = [];
   const draw = () => {
@@ -2864,6 +2981,12 @@ function readEditorFields() {
   ED.place = (label || url) ? { label, url } : null;
 }
 
+/** Tant qu'aucun jour n'a été touché, la nouvelle alarme va à la prochaine fois que cette heure se présente. */
+function autoDay() {
+  if (!ED || !ED._autoDay || ED.schedule.type !== 'dates') return;
+  const d = quickDate(ED.time || '07:30');
+  ED.schedule.dates = [ymd(d)];
+}
 function updateEdNext() {
   const el = $('#edNext');
   if (!el || !ED) return;
@@ -2918,13 +3041,14 @@ function findClashes(groupA, groupB) {
 function clashMessage(hits, intro, question) {
   const pairs = [...new Set(hits.map(h => `« ${h.a.title || 'Alarme'} » / « ${h.b.title || 'Alarme'} » à ${fmtTime(h.d)}`))].slice(0, 3);
   const srcs = [...new Set(hits.map(h => (h.a.source || h.b.source || {}).name).filter(Boolean))];
-  return `⚠️ Alarmes en double\n\n${intro}\n${hits.length} sonnerie${hits.length > 1 ? 's' : ''} en double, la première ${relDay(hits[0].d)} à ${fmtTime(hits[0].d)}.\n\n${pairs.join('\n')}${srcs.length ? `\n\nImport concerné : ${srcs.join(', ')}` : ''}\n\n${question}`;
+  return `Alarmes en double\n\n${intro}\n${hits.length} sonnerie${hits.length > 1 ? 's' : ''} en double, la première ${relDay(hits[0].d)} à ${fmtTime(hits[0].d)}.\n\n${pairs.join('\n')}${srcs.length ? `\n\nImport concerné : ${srcs.join(', ')}` : ''}\n\n${question}`;
 }
 
 async function editorAction(act, el) {
   const sc = ED.schedule;
-  if (act === 'close') { closeSheet(); return; }
+  if (act === 'close') { if (leaveEditor()) closeSheet(); return; }
   readEditorFields();
+  if (act === 'save') autoDay();
   switch (act) {
     case 'save': {
       if (sc.type === 'dates' && !sc.dates.length) { toast('Choisis au moins une date dans le calendrier.'); return; }
@@ -2935,11 +3059,20 @@ async function editorAction(act, el) {
       if (!ED.title) ED.title = ED.description.split('\n')[0].slice(0, 60) || 'Alarme';
       if (isRel(ED) && !occurrences(ED, new Date(), addDays(new Date(), 400), 1).length) { toast('Aucun cours trouvé : vérifie le calendrier coché (il doit avoir les horaires).', 4500); return; }
       if (!el || el.dataset.ed !== 'savenow') {
+        const same = S.alarms.find(x => x.id === ED.id);
+        const moved = !same || same.time !== ED.time || JSON.stringify(same.schedule) !== JSON.stringify(ED.schedule);
+        if (moved && !nextOcc({ ...ED, enabled: true })) {
+          if (sc.type === 'dates') {
+            const d = quickDate(ED.time);
+            if (!confirm(`${sc.dates.length > 1 ? 'Toutes ces dates sont passées' : 'Cette date est déjà passée'} : l’alarme ne sonnerait jamais.\n\nLa mettre ${relDay(d)} à ${fmtTime(d)} ?`)) { toast('Choisis une date à venir dans le calendrier'); return; }
+            sc.dates = [ymd(d)];
+          } else if (!confirm('Avec ces réglages, l’alarme ne sonnera jamais. L’enregistrer quand même ?')) return;
+        }
         const groups = findNear(ED);
         if (groups.length) { openConflicts(groups); return; }
       }
       const isNew = ED._isNew;
-      delete ED._isNew; delete ED._calMonth;
+      delete ED._isNew; delete ED._calMonth; delete ED._autoDay; delete ED._ref;
       ED.updatedAt = Date.now();
       if (ED.source) ED.source.edited = true;
       const i = S.alarms.findIndex(x => x.id === ED.id);
@@ -2957,13 +3090,13 @@ async function editorAction(act, el) {
     }
     case 'delete':
       if (!confirm('Supprimer cette alarme ?')) return;
-      { const old = S.alarms.find(x => x.id === ED.id); if (old) await toTrash([old], 'Supprimée (fiche)'); }
+      { const old = S.alarms.find(x => x.id === ED.id); if (old) { await rememberDeleted([old]); await toTrash([old], 'Supprimée (fiche)'); } }
       S.alarms = S.alarms.filter(x => x.id !== ED.id);
       closeSheet(); await saveAlarms(); render(); toast('Alarme supprimée');
       return;
     case 'dup': {
       const copy = clone(ED); copy.id = uid(); copy.title = (copy.title || 'Alarme') + ' (copie)'; copy.source = null;
-      copy._isNew = true; copy._calMonth = ED._calMonth;
+      copy._isNew = true; copy._calMonth = ED._calMonth; copy._ref = '-';
       ED = copy; renderEditor(); toast('Copie créée, pense à enregistrer');
       return;
     }
@@ -3002,14 +3135,14 @@ async function editorAction(act, el) {
       try { await Native.openEvent({ id: ED.event.id, begin: ED.event.begin, end: ED.event.end }); } catch (e) { toast('Impossible d’ouvrir l’agenda'); }
       return;
     case 'preview': togglePreview(effRing(ED).sound); return;
-    case 'quick': closeSheet(); openQuick(); return;
+    case 'quick': if (leaveEditor()) { closeSheet(); openQuick(); } return;
     case 'nl': {
       const txt = ($('#edNl') || {}).value || '';
       const r = parseNatural(txt);
       if (!r) { toast('Je n’ai pas compris. Exemple : « demain 7h30 sortir la poubelle »', 4000); return; }
       if (r.title) ED.title = r.title;
       if (r.time) ED.time = r.time;
-      if (r.schedule) ED.schedule = r.schedule;
+      if (r.schedule) { ED.schedule = r.schedule; ED._autoDay = false; }
       { const d0 = r.schedule && r.schedule.dates && r.schedule.dates[0] ? parseYmd(r.schedule.dates[0]) : new Date(); ED._calMonth = new Date(d0.getFullYear(), d0.getMonth(), 1); }
       renderEditor();
       const n = nextOcc(ED);
@@ -3211,7 +3344,7 @@ function bindSheet() {
       readEditorFields();
       const s2 = btn.dataset.day, d = parseYmd(s2);
       const toggle = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v];
-      if (sc.type === 'dates') sc.dates = toggle(sc.dates, s2).sort();
+      if (sc.type === 'dates') { sc.dates = ED._autoDay && !sc.dates.includes(s2) ? [s2] : toggle(sc.dates, s2).sort(); ED._autoDay = false; }
       else if (ruleMatches(sc, d)) { sc.except = toggle(sc.except || [], s2); sc.extra = (sc.extra || []).filter(x => x !== s2); }
       else { sc.extra = toggle(sc.extra || [], s2); sc.except = (sc.except || []).filter(x => x !== s2); }
       refreshEditorCalendar(); return;
@@ -3233,7 +3366,7 @@ function bindSheet() {
       $$('.levels button', s).forEach(b => b.classList.remove('on'));
       refreshEditorCalendar();
     }
-    if (e.target.id === 'edTime' || e.target.id === 'edStart' || e.target.id === 'edEnd') { readEditorFields(); refreshEditorCalendar(); }
+    if (e.target.id === 'edTime' || e.target.id === 'edStart' || e.target.id === 'edEnd') { readEditorFields(); autoDay(); refreshEditorCalendar(); }
     if (e.target.id === 'edRelBefore') { readEditorFields(); const pv = $('#edRelPrev'); if (pv) pv.textContent = relPreview(ED) || '—'; refreshEditorCalendar(); }
     if (e.target.id === 'edEvOffset') { const y = $('#sheet').scrollTop; readEditorFields(); renderEditor(); $('#sheet').scrollTop = y; }
     if (e.target.id === 'edMode') { const y = $('#sheet').scrollTop; readEditorFields(); renderEditor(); $('#sheet').scrollTop = y; }
@@ -3246,7 +3379,7 @@ function bindSheet() {
   s.addEventListener('change', async e => {
     if (e.target.dataset && e.target.dataset.dtbackup) {
       const a = S.alarms.find(x => x.id === e.target.dataset.dtbackup);
-      if (a) { a.backup = e.target.checked; a.updatedAt = Date.now(); await saveAlarms(); toast(a.backup ? '🛟 Secours activé : créé à l’ouverture de l’appli, dans les 24 h avant la sonnerie' : 'Secours désactivé', 4500); if (a.backup) syncBackup(); }
+      if (a) { a.backup = e.target.checked; a.updatedAt = Date.now(); await saveAlarms(); toast(a.backup ? 'Secours activé : créé à l’ouverture de l’appli, dans les 24 h avant la sonnerie' : 'Secours désactivé', 4500); if (a.backup) syncBackup(); }
       return;
     }
     if (ED && e.target.id === 'edSchoolFile' && e.target.files[0]) {
@@ -3282,36 +3415,36 @@ function openDetail(id) {
   const s = $('#sheet');
   s.innerHTML = `
   <div class="sheet-head">
-    <button data-dt="close">✕</button>
+    <button data-dt="close" aria-label="Fermer"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
     <h3>Détails</h3>
     <button class="save" data-dt="edit" data-id="${a.id}">Modifier</button>
   </div>
   <div class="sheet-body">
-    <div class="detail-hero" style="--c:${colorOf(a)}">
+    <div class="detail-hero" style="--c:${cssColor(a)}">
       <div class="lvl">${esc(levelOf(a) && !a.customColor ? levelOf(a).label : 'Alarme')}${a.mode === 'notif' ? ' · rappel discret' : ''}</div>
       <h3>${esc(a.title || 'Alarme')}</h3>
       <div class="when">${isRel(a) ? esc(relLabel(a.schedule.rel)) : a.time} · ${esc(scheduleSummary(a))}</div>
-      ${a.mode !== 'notif' ? `<div class="when" style="font-size:13px;opacity:.85;margin-top:4px">🎵 ${esc(ringSummary(a))}</div>` : ''}
+      ${a.mode !== 'notif' ? `<div class="when" style="font-size:13px;opacity:.85;margin-top:4px"><svg class="i" aria-hidden="true"><use href="#i-music"/></svg>${esc(ringSummary(a))}</div>` : ''}
     </div>
     <label class="f">Description</label>
     <div class="card desc">${esc(a.description || '(pas de description)')}</div>
     ${a.photos && a.photos.length ? `<label class="f">Photos</label>${a.photos.map(p => `<img class="big-photo" src="${p}" alt="">`).join('')}` : ''}
     ${c ? `<label class="f">Contact</label>
-      <div class="attach"><span>👤</span><div class="t"><b>${esc(c.name || 'Contact')}</b><small>${esc([c.phone, c.email].filter(Boolean).join(' · '))}</small></div></div>
+      <div class="attach"><span><svg class="i" aria-hidden="true"><use href="#i-user"/></svg></span><div class="t"><b>${esc(c.name || 'Contact')}</b><small>${esc([c.phone, c.email].filter(Boolean).join(' · '))}</small></div></div>
       <div class="btns" style="margin-top:0">
-        ${c.phone ? `<a class="linkbtn" href="tel:${esc(c.phone.replace(/\s/g, ''))}">📞 Appeler</a><a class="linkbtn" href="sms:${esc(c.phone.replace(/\s/g, ''))}">💬 SMS</a><a class="linkbtn" href="https://wa.me/${esc(c.phone.replace(/[^\d]/g, ''))}">WhatsApp</a>` : ''}
-        ${c.email ? `<a class="linkbtn" href="mailto:${esc(c.email)}">✉️ E-mail</a>` : ''}
+        ${c.phone ? `<a class="linkbtn" href="tel:${esc(c.phone.replace(/\s/g, ''))}"><svg class="i" aria-hidden="true"><use href="#i-tel"/></svg>Appeler</a><a class="linkbtn" href="sms:${esc(c.phone.replace(/\s/g, ''))}"><svg class="i" aria-hidden="true"><use href="#i-msg"/></svg>SMS</a><a class="linkbtn" href="https://wa.me/${esc(c.phone.replace(/[^\d]/g, ''))}">WhatsApp</a>` : ''}
+        ${c.email ? `<a class="linkbtn" href="mailto:${esc(c.email)}"><svg class="i" aria-hidden="true"><use href="#i-mail"/></svg>E-mail</a>` : ''}
       </div>` : ''}
     ${a.place ? `<label class="f">Lieu</label>
-      <div class="attach"><span>📍</span><div class="t"><b>${esc(a.place.label || 'Lieu')}</b>${a.place.url ? `<small>${esc(a.place.url)}</small>` : ''}</div>${(a.place.url || !/^salle\b/i.test(a.place.label || '')) ? `<a href="${esc(mapsUrl(a.place))}">Ouvrir Maps</a>` : ''}</div>` : ''}
+      <div class="attach"><span><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg></span><div class="t"><b>${esc(a.place.label || 'Lieu')}</b>${a.place.url ? `<small>${esc(a.place.url)}</small>` : ''}</div>${(a.place.url || !/^salle\b/i.test(a.place.label || '')) ? `<a href="${esc(mapsUrl(a.place))}">Ouvrir Maps</a>` : ''}</div>` : ''}
     ${a.event ? `<label class="f">Événement de l’agenda</label>
-      <div class="attach"><span>📅</span><div class="t"><b>${esc(a.event.title || 'Événement')}</b><small>${esc(eventLabel(a.event))}${a.event.missing ? ' · introuvable' : ''}</small></div>
+      <div class="attach"><span><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg></span><div class="t"><b>${esc(a.event.title || 'Événement')}</b><small>${esc(eventLabel(a.event))}${a.event.missing ? ' · introuvable' : ''}</small></div>
       ${isNative ? `<button class="btn small" data-dt="openevent" data-id="${a.id}">Ouvrir</button>` : ''}</div>` : ''}
     ${similarOf(a).length > 1 ? `<div class="btns"><button class="btn" data-dt="similar" data-id="${a.id}">≈ Sélectionner les ${similarOf(a).length} semblables</button></div><p class="note" style="margin-top:4px">Même titre et même heure : pour les modifier ou supprimer toutes, ou en choisir certaines dans un calendrier.</p>` : ''}
-    ${a.enabled && a.schedule.type !== 'dates' && nx.length ? `<div class="btns"><button class="btn" data-dt="skip" data-id="${a.id}">⏭ Sauter la prochaine (${esc(relDay(nx[0]))})</button></div>` : ''}
-    ${a.schedule.type !== 'dates' && (a.schedule.except || []).some(d => d >= ymd(today0())) ? `<p class="note" style="margin:8px 0 4px">Jours sautés (touche pour rétablir) :</p><div class="chips">${a.schedule.except.filter(d => d >= ymd(today0())).sort().map(d => `<button class="chip del" data-dt="unskip" data-id="${a.id}" data-day="${d}">${fmtShort(parseYmd(d))} ✕</button>`).join('')}</div>` : ''}
-    ${isNative && a.mode !== 'notif' ? `<div class="card backupbox"><div class="row"><div><b>🛟 Alarme de secours</b><div class="note" style="margin:0">Copie dans l’Horloge du téléphone, ${Number(S.settings.backupDelay ?? 5)} min après, au cas où le système arrêterait l’appli. Expérimental.</div></div>
-      <label class="switch"><input type="checkbox" data-dtbackup="${a.id}" ${a.backup ? 'checked' : ''}><span></span></label></div></div>` : ''}
+    ${a.enabled && a.schedule.type !== 'dates' && nx.length ? `<div class="btns"><button class="btn" data-dt="skip" data-id="${a.id}"><svg class="i" aria-hidden="true"><use href="#i-skip"/></svg>Sauter la prochaine (${esc(relDay(nx[0]))})</button></div>` : ''}
+    ${a.schedule.type !== 'dates' && (a.schedule.except || []).some(d => d >= ymd(today0())) ? `<p class="note" style="margin:8px 0 4px">Jours sautés (touche pour rétablir) :</p><div class="chips">${a.schedule.except.filter(d => d >= ymd(today0())).sort().map(d => `<button class="chip del" data-dt="unskip" data-id="${a.id}" data-day="${d}">${fmtShort(parseYmd(d))} ×</button>`).join('')}</div>` : ''}
+    ${isNative && a.mode !== 'notif' ? `<div class="card backupbox"><div class="row"><div><b><svg class="i" aria-hidden="true"><use href="#i-buoy"/></svg>Alarme de secours</b><div class="note" style="margin:0">Copie dans l’Horloge du téléphone, ${Number(S.settings.backupDelay ?? 5)} min après, au cas où le système arrêterait l’appli. Expérimental.</div></div>
+      <label class="switch"><input type="checkbox" aria-label="Alarme de secours" data-dtbackup="${a.id}" ${a.backup ? 'checked' : ''}><span></span></label></div></div>` : ''}
     <label class="f">Prochaines sonneries</label>
     ${nx.length ? `<div class="card occ">${nx.map(d => `<div>${capital(relDay(d))} ${fmtTime(d)}</div>`).join('')}</div>` : `<p class="note">${a.enabled ? 'Aucune sonnerie à venir.' : 'Alarme désactivée.'}</p>`}
   </div>`;
@@ -3343,17 +3476,16 @@ function parseDateCell(v, yearFor) {
     return p ? { y: p.y, m: p.m, d: p.d } : null;
   }
   if (v instanceof Date) return { y: v.getFullYear(), m: v.getMonth() + 1, d: v.getDate() };
+  const ok = (y, m, d) => { const t = new Date(y, m - 1, d); return m >= 1 && m <= 12 && t.getMonth() === m - 1 && t.getDate() === d ? { y, m, d } : null; };
+  const yr = (x, mo) => { if (!x) return yearFor(mo); const y = +x; return y < 100 ? y + 2000 : y; };
   const s = String(v).trim();
-  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (m) return { y: +m[1], m: +m[2], d: +m[3] };
+  let m = s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/);
+  if (m) return ok(+m[1], +m[2], +m[3]);
   m = s.match(/(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?/);
-  if (m) {
-    const d = +m[1], mo = +m[2];
-    if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
-    let y = m[3] ? +m[3] : yearFor(mo);
-    if (y < 100) y += 2000;
-    return { y, m: mo, d };
-  }
+  if (m) return ok(yr(m[3], +m[2]), +m[2], +m[1]);
+  // « mardi 5 janvier », « lun. 11 janv. 2027 », « 1er mars »
+  m = norm(s).match(/(\d{1,2})(?:er)?\s+(janv|fevr|mars|avr|mai|juin|juil|aout|sept|oct|nov|dec)[a-z]*\.?(?:\s+(\d{4}))?/);
+  if (m) { const mo = ['janv', 'fevr', 'mars', 'avr', 'mai', 'juin', 'juil', 'aout', 'sept', 'oct', 'nov', 'dec'].indexOf(m[2]) + 1; return ok(yr(m[3], mo), mo, +m[1]); }
   return null;
 }
 
@@ -3477,6 +3609,10 @@ function newImportState(parsed) {
     colors: { star: 'urgent', int: 'important', other: 'normal' },
     sourceName: parsed.name,
   });
+  // « Séances (1).xlsx » ou « Copie de Séances » : même fichier téléchargé une seconde fois
+  const clean = parsed.name.replace(/^copie de\s+/i, '').replace(/\s*(\(\d+\)|[-–]\s*copie( \(\d+\))?)\s*$/i, '').trim() || parsed.name;
+  const srcs = [...new Set(S.alarms.filter(a => a.source).map(a => a.source.name))];
+  S.imp.sourceName = srcs.find(n => norm(n) === norm(parsed.name)) || srcs.find(n => norm(n) === norm(clean)) || clean;
   setupImportSheet();
   const M = S.imp.map;
   if (M.time !== undefined && M.group === undefined && M.type === undefined) S.imp.remind = 'exact';
@@ -3494,7 +3630,7 @@ function buildCandidates() {
   const I = S.imp, M = I.map;
   const yearFor = mo => (mo >= 8 ? I.schoolYear : I.schoolYear + 1);
   const g = (r, k) => (M[k] !== undefined ? r[M[k]] : '');
-  const out = [], skipped = { nodate: 0, past: 0 };
+  const out = [], skipped = { nodate: 0, past: 0, bad: [] };
   const now = new Date();
   for (const r of I.dataRows) {
     const kind = rowKind(cellText(g(r, 'type')));
@@ -3511,7 +3647,7 @@ function buildCandidates() {
       if (!I.selSubjects.has(subj)) continue;
     }
     const dt = parseDateCell(g(r, 'date'), yearFor);
-    if (!dt) { skipped.nodate++; continue; }
+    if (!dt) { skipped.nodate++; skipped.bad.push(cellText(g(r, 'date')) || '(vide)'); continue; }
     const eventDay = new Date(dt.y, dt.m - 1, dt.d);
     const slot = cellText(g(r, 'time'));
     const startTime = parseTimeCell(g(r, 'time'));
@@ -3527,7 +3663,9 @@ function buildCandidates() {
       ringDay = new Date(t); ringDay.setHours(0, 0, 0, 0); ringTime = fmtTime(t); prefix = `Dans ${I.beforeMin} min`;
     }
     const ringAt = atTime(ymd(ringDay), ringTime);
-    if (I.skipPast && ringAt < now) { skipped.past++; continue; }
+    // les lignes passées comptent encore pour numéroter les séances identiques : sinon les clés changeraient avec le temps
+    const past = I.skipPast && ringAt < now;
+    if (past) skipped.past++;
 
     const room = cellText(g(r, 'room'));
     const desc = cellText(g(r, 'desc'));
@@ -3539,7 +3677,7 @@ function buildCandidates() {
     const key = I.remind === 'exact' ? [ymd(eventDay), ringTime, label].join('|')
       : (title || grp) ? [grp, title, M.type !== undefined ? kind : ''].join('|') : ymd(eventDay) + '|' + label;
     const level = I.colors[kind] || 'normal';
-    out.push({ key, title: fullTitle, description, date: ymd(ringDay), time: ringTime, level, place: room ? { label: /^\d/.test(room) ? 'Salle ' + room : room, url: '' } : null, eventDay: ymd(eventDay) });
+    out.push({ key, base: key, past, title: fullTitle, description, date: ymd(ringDay), time: ringTime, level, place: room ? { label: /^\d/.test(room) ? 'Salle ' + room : room, url: '' } : null, eventDay: ymd(eventDay) });
   }
   // clés en double (même séance listée deux fois) : on rend la clé unique avec la date
   const seen = {};
@@ -3550,26 +3688,61 @@ function buildCandidates() {
     c.key = k; seen[k] = 1;
   }
   const ex = new Set(S.imp.recreate ? [] : (S.skip || {})[S.imp.sourceName] || []);
-  const kept = out.filter(c => !ex.has(c.key));
-  skipped.excluded = out.length - kept.length;
+  const live = out.filter(c => !c.past);
+  // date supprimée à la main : reconnue par la séance ET son jour (les anciennes suppressions n'ont que la séance)
+  const kept = live.filter(c => !ex.has(skipKey(c.key, c.eventDay)) && !ex.has(c.key));
+  skipped.excluded = live.length - kept.length;
   return { list: kept, skipped };
+}
+const skipKey = (key, day) => day ? key + '\u0001' + day : key;
+const baseOf = a => a.source.base || String(a.source.key || '').replace(/(\|\d{4}-\d\d-\d\d)?(#\d+)?$/, '');
+const importFields = c => ({ title: c.title, description: c.description, time: c.time, level: c.level, date: c.date });
+
+/** Contenu final d'une alarme déjà importée : le fichier gagne, sauf sur ce que Chris a retouché lui-même. */
+function mergeImport(a, c) {
+  const cur = { title: a.title, description: a.description, time: a.time, level: a.customColor ? '*' : a.level, date: a.schedule.type === 'dates' ? a.schedule.dates[0] : '*' };
+  const orig = a.source.orig || (a.source.edited ? { title: '', description: '', time: '', level: '', date: cur.date } : cur);
+  const out = {}; let mine = false;
+  for (const k of Object.keys(cur)) {
+    const touched = cur[k] !== orig[k];
+    // date déplacée à la main : gardée tant que la date du fichier n'a pas changé
+    if (touched && !(k === 'date' && c.date !== orig.date && cur.date !== '*') && cur[k] !== c[k]) { out[k] = cur[k]; mine = true; } else out[k] = c[k];
+  }
+  return { out, mine, changed: Object.keys(cur).some(k => out[k] !== cur[k]) };
 }
 
 function diffImport(cands) {
   const src = S.imp.sourceName;
   const existing = S.alarms.filter(a => a.source && a.source.name === src);
-  const byKey = new Map(existing.map(a => [a.source.key, a]));
-  const res = { add: [], upd: [], same: [], del: [] };
-  const seen = new Set();
+  const res = { add: [], upd: [], same: [], del: [], mine: 0 };
+  const left = new Set(existing), found = new Map();
+  const pick = f => { for (const c of cands) { if (found.has(c)) continue; for (const a of left) if (f(a, c)) { found.set(c, a); left.delete(a); break; } } };
+  pick((a, c) => baseOf(a) === c.base && a.source.day === c.eventDay); // même séance, même jour
+  pick((a, c) => a.source.key === c.key);
+  pick((a, c) => baseOf(a) === c.base && !!nextOcc({ ...a, enabled: true })); // même séance, date déplacée
   for (const c of cands) {
-    const a = byKey.get(c.key);
-    seen.add(c.key);
+    const a = found.get(c);
     if (!a) { res.add.push(c); continue; }
-    const changed = a.schedule.dates[0] !== c.date || a.time !== c.time || a.title !== c.title || a.description !== c.description || a.level !== c.level;
-    (changed ? res.upd : res.same).push({ c, a });
+    const m = mergeImport(a, c);
+    if (m.mine) res.mine++;
+    (m.changed ? res.upd : res.same).push({ c, a, m });
   }
-  for (const a of existing) if (!seen.has(a.source.key)) res.del.push(a);
+  res.del = [...left];
   return res;
+}
+
+/** Un import existant qui contient en bonne partie les mêmes séances (fichier renommé). */
+function similarSource(cands) {
+  const names = [...new Set(S.alarms.filter(a => a.source).map(a => a.source.name))];
+  if (!cands.length || names.includes(S.imp.sourceName)) return null;
+  const mine = new Set(cands.map(c => c.base));
+  let best = null, score = 0;
+  for (const n of names) {
+    const b = new Set(S.alarms.filter(a => a.source && a.source.name === n).map(baseOf));
+    const k = [...mine].filter(x => b.has(x)).length / mine.size;
+    if (k >= 0.5 && k > score) { best = n; score = k; }
+  }
+  return best;
 }
 
 async function applyImport() {
@@ -3578,21 +3751,25 @@ async function applyImport() {
   const src = S.imp.sourceName;
   const school = S.alarms.filter(isSchoolAlarm);
   if (school.length) {
-    const pseudo = list.map(c => ({ title: c.title, time: c.time, source: { name: src }, schedule: { type: 'dates', dates: [c.date] } }));
+    const pseudo = d.add.map(c => ({ title: c.title, time: c.time, source: { name: src }, schedule: { type: 'dates', dates: [c.date] } }));
     const hits = findClashes(school, pseudo);
     if (hits.length && !confirm(clashMessage(hits, 'Ce fichier crée des alarmes qui sonnent au même moment que tes alarmes « selon calendrier ».', 'Importer quand même ?'))) return false;
   }
   const mk = c => {
     const a = blankAlarm(c.date);
-    Object.assign(a, { title: c.title, description: c.description, time: c.time, level: c.level, place: c.place, source: { name: src, key: c.key, file: S.imp.fileName } });
+    Object.assign(a, { title: c.title, description: c.description, time: c.time, level: c.level, place: c.place, source: { name: src, key: c.key, base: c.base, day: c.eventDay, file: S.imp.fileName, orig: importFields(c) } });
     return a;
   };
   for (const c of d.add) S.alarms.push(mk(c));
-  for (const { c, a } of d.upd) {
-    a.title = c.title; a.description = c.description; a.time = c.time; a.level = c.level; a.customColor = false; a.color = '';
-    a.schedule = newSchedule('dates'); a.schedule.dates = [c.date];
-    if (c.place && !a.place) a.place = c.place;
-    a.updatedAt = Date.now();
+  for (const { c, a, m } of [...d.upd, ...d.same]) {
+    if (m.changed) {
+      a.title = m.out.title; a.description = m.out.description; a.time = m.out.time;
+      if (m.out.level !== '*') a.level = m.out.level;
+      if (m.out.date !== '*') { a.schedule = newSchedule('dates'); a.schedule.dates = [m.out.date]; }
+      if (c.place && !a.place) a.place = c.place;
+      a.updatedAt = Date.now();
+    }
+    Object.assign(a.source, { key: c.key, base: c.base, day: c.eventDay, orig: importFields(c) });
   }
   let removed = 0;
   if (S.imp.removeMissing) {
@@ -3627,16 +3804,17 @@ function renderImport(v) {
         <div class="btns"><button class="btn primary" data-imp="pick">Choisir un fichier</button></div>
         <input type="file" id="impFile" accept=".xlsx,.xls,.ods,.csv,.ics,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/calendar" hidden>
       </div>
-      ${srcList.length ? `<h2>Imports existants</h2>${srcList.map(([n, c]) => { const ex = ((S.skip || {})[n] || []).length; return `<div class="card"><div class="row"><div><b>${esc(n)}</b><div class="note">${c} alarme${c > 1 ? 's' : ''}${ex ? ` · ${ex} date${ex > 1 ? 's' : ''} supprimée${ex > 1 ? 's' : ''} à la main (non recréée${ex > 1 ? 's' : ''} à l’import)` : ''}</div></div><button class="btn small danger" style="flex:none" data-delsrc="${esc(n)}">Tout supprimer</button></div>${ex ? `<div class="btns" style="margin:6px 0 0"><button class="btn small" data-unskip="${esc(n)}">↺ Les recréer au prochain import</button></div>` : ''}</div>`; }).join('')}` : ''}`;
+      ${srcList.length ? `<h2>Imports existants</h2>${srcList.map(([n, c]) => { const ex = ((S.skip || {})[n] || []).length; return `<div class="card"><div class="row"><div><b>${esc(n)}</b><div class="note">${c} alarme${c > 1 ? 's' : ''}${ex ? ` · ${ex} date${ex > 1 ? 's' : ''} supprimée${ex > 1 ? 's' : ''} à la main (non recréée${ex > 1 ? 's' : ''} à l’import)` : ''}</div></div><button class="btn small danger" style="flex:none" data-delsrc="${esc(n)}">Tout supprimer</button></div>${ex ? `<div class="btns" style="margin:6px 0 0"><button class="btn small" data-unskip="${esc(n)}"><svg class="i" aria-hidden="true"><use href="#i-undo"/></svg>Les recréer au prochain import</button></div>` : ''}</div>`; }).join('')}` : ''}`;
     return;
   }
 
   const M = I.map;
-  const colSel = c => `<select data-map="${c.k}"><option value="">— aucune —</option>${I.header.map((h, i) => `<option value="${i}" ${M[c.k] === i ? 'selected' : ''}>${esc(h || 'Colonne ' + (i + 1))}</option>`).join('')}</select>`;
+  const colSel = c => `<select data-map="${c.k}" aria-label="Colonne ${esc(c.label)}"><option value="">— aucune —</option>${I.header.map((h, i) => `<option value="${i}" ${M[c.k] === i ? 'selected' : ''}>${esc(h || 'Colonne ' + (i + 1))}</option>`).join('')}</select>`;
   const { list, skipped } = buildCandidates();
   const diff = diffImport(list);
+  const twin = similarSource(list);
   const tag = c => diff.add.includes(c) ? '<span class="tag new">nouvelle</span>' : diff.upd.some(x => x.c === c) ? '<span class="tag upd">modifiée</span>' : '<span class="tag">inchangée</span>';
-  const lvlSel = k => `<select data-color="${k}">${LEVELS.map(l => `<option value="${l.id}" ${I.colors[k] === l.id ? 'selected' : ''}>${l.label}</option>`).join('')}</select>`;
+  const lvlSel = k => `<select data-color="${k}" aria-label="Couleur">${LEVELS.map(l => `<option value="${l.id}" ${I.colors[k] === l.id ? 'selected' : ''}>${l.label}</option>`).join('')}</select>`;
   const sy = I.schoolYear;
 
   v.innerHTML = `
@@ -3644,11 +3822,11 @@ function renderImport(v) {
   <div class="steps">
     <div class="step card">
       <h4>Feuille et colonnes</h4>
-      ${I.sheets.length > 1 ? `<label class="f">Feuille</label><select id="impSheet">${I.sheets.map(n => `<option ${n === I.sheet ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}
+      ${I.sheets.length > 1 ? `<label class="f">Feuille</label><select id="impSheet" aria-label="Feuille">${I.sheets.map(n => `<option ${n === I.sheet ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}
       <label class="f">Colonnes reconnues (modifiables)</label>
       <div class="map">${COLS.map(c => `<span>${c.label}${c.req ? ' *' : ''}</span>${colSel(c)}`).join('')}</div>
       <label class="f">Année scolaire (pour les dates sans année)</label>
-      <select id="impYear">${[sy - 1, sy, sy + 1].map(y => `<option value="${y}" ${y === sy ? 'selected' : ''}>${y}-${y + 1} (sept.-déc. ${y}, janv.-août ${y + 1})</option>`).join('')}</select>
+      <select id="impYear" aria-label="Année scolaire">${[sy - 1, sy, sy + 1].map(y => `<option value="${y}" ${y === sy ? 'selected' : ''}>${y}-${y + 1} (sept.-déc. ${y}, janv.-août ${y + 1})</option>`).join('')}</select>
     </div>
 
     <div class="step card">
@@ -3689,12 +3867,13 @@ function renderImport(v) {
       <h4>Vérifier et créer</h4>
       <label class="f">Nom de l'import (sert à reconnaître le fichier au prochain import)</label>
       <input type="text" id="impName" value="${esc(I.sourceName)}">
-      <div class="summary"><b>${list.length}</b> alarmes : ${diff.add.length} nouvelles, ${diff.upd.length} modifiées, ${diff.same.length} inchangées.
-        ${skipped.past ? `<br>${skipped.past} lignes ignorées (dates passées).` : ''}${skipped.nodate ? `<br>${skipped.nodate} lignes sans date lisible.` : ''}${skipped.excluded ? `<br>${skipped.excluded} date(s) que tu as supprimée(s) ne seront pas recréées.` : ''}</div>
+      ${twin ? `<div class="card banner"><b>Même fichier que « ${esc(twin)} » ?</b><div class="note">Il contient les mêmes séances. Sans mise à jour de cet import, tu aurais toutes les alarmes en double.</div><div class="btns" style="margin:8px 0 0"><button class="btn small primary" data-twin="${esc(twin)}">Mettre à jour « ${esc(twin)} »</button></div></div>` : ''}
+      <div class="summary"><b>${list.length}</b> alarmes : ${diff.add.length} nouvelles, ${diff.upd.length} modifiées, ${diff.same.length} inchangées.${diff.mine ? `<br>${diff.mine} gardent tes retouches (titre, heure, couleur ou date).` : ''}
+        ${skipped.past ? `<br>${skipped.past} lignes ignorées (dates passées).` : ''}${skipped.nodate ? `<br>${skipped.nodate} ligne(s) sans date lisible : ${esc([...new Set(skipped.bad)].slice(0, 5).map(x => `« ${x.slice(0, 24)} »`).join(', '))}${new Set(skipped.bad).size > 5 ? '…' : ''}` : ''}${skipped.excluded ? `<br>${skipped.excluded} date(s) que tu as supprimée(s) ne seront pas recréées.` : ''}</div>
       ${skipped.excluded || I.recreate ? `<label class="custom-color"><input type="checkbox" id="impRecreate" ${I.recreate ? 'checked' : ''} style="width:20px;height:20px"> Recréer aussi les dates supprimées à la main</label>` : ''}
       ${diff.del.length ? `<label class="custom-color"><input type="checkbox" id="impDel" ${I.removeMissing ? 'checked' : ''} style="width:20px;height:20px"> Supprimer ${diff.del.length} alarme(s) de cet import absente(s) du fichier ou des filtres</label>` : ''}
       <div class="preview" style="margin-top:8px">
-        ${list.slice(0, 150).map(c => `<div style="--c:${LEVELS.find(l => l.id === c.level).color}"><span class="dot"></span><span style="flex:1"><b>${fmtShort(parseYmd(c.date))} ${c.time}</b> — ${esc(c.title)}</span>${tag(c)}</div>`).join('')}
+        ${list.slice(0, 150).map(c => `<div style="--c:${cssLevel(c.level)}"><span class="dot"></span><span style="flex:1"><b>${fmtShort(parseYmd(c.date))} ${c.time}</b> — ${esc(c.title)}</span>${tag(c)}</div>`).join('')}
         ${diff.del.map(a => `<div style="--c:#999"><span class="dot"></span><span style="flex:1;text-decoration:line-through">${esc(a.title)}</span><span class="tag del">retirée</span></div>`).join('')}
         ${list.length > 150 ? `<div class="note">… et ${list.length - 150} autres</div>` : ''}
         ${!list.length && !diff.del.length ? '<div class="note">Aucune ligne ne correspond aux choix.</div>' : ''}
@@ -3727,7 +3906,8 @@ function bindImport() {
       await saveAlarms(); render(); toast('Alarmes supprimées'); return;
     }
     if (!I) return;
-    if (b.dataset.f) I.filter = b.dataset.f;
+    if (b.dataset.twin) I.sourceName = b.dataset.twin;
+    else if (b.dataset.f) I.filter = b.dataset.f;
     else if (b.dataset.rm) I.remind = b.dataset.rm;
     else if (b.dataset.grp !== undefined) { const x = b.dataset.grp; I.selGroups.has(x) ? I.selGroups.delete(x) : I.selGroups.add(x); }
     else if (b.dataset.subj !== undefined) { const x = b.dataset.subj; I.selSubjects.has(x) ? I.selSubjects.delete(x) : I.selSubjects.add(x); }
@@ -3799,7 +3979,7 @@ function bulkResultHTML() {
 
 function backupStatus() {
   const t = S.settings.lastBackup;
-  if (!t) return S.alarms.length ? '⚠️ Aucune sauvegarde pour l’instant.' : 'Aucune sauvegarde pour l’instant.';
+  if (!t) return S.alarms.length ? 'Aucune sauvegarde pour l’instant.' : 'Aucune sauvegarde pour l’instant.';
   const days = Math.floor((Date.now() - t) / 86400000);
   return `Dernière sauvegarde : ${days === 0 ? 'aujourd’hui' : days === 1 ? 'hier' : 'il y a ' + days + ' jours'}${S.settings.lastBackupName ? ' (' + esc(S.settings.lastBackupName) + ')' : ''}.`;
 }
@@ -3807,11 +3987,29 @@ function backupDue() {
   return S.alarms.length >= 5 && (!S.settings.lastBackup || Date.now() - S.settings.lastBackup > 30 * 86400000);
 }
 
-async function doBackup() {
+/** Contenu complet d'une sauvegarde. */
+function backupContent() {
   const settings = Object.assign({}, S.settings);
+  delete settings.restoredAt; delete settings.lastAutoBackup;
   delete settings.lastBackup; delete settings.lastBackupName; delete settings.lastBackupUri;
   const data = { app: 'alarmes', version: VERSION, exportedAt: new Date().toISOString(), alarms: S.alarms, settings, library: S.library || [], calendars: S.cals || [], importSkip: S.skip || {} };
-  const content = JSON.stringify(data);
+  return JSON.stringify(data);
+}
+/** Sauvegarde silencieuse chaque semaine dans Téléchargements/Alarmes (les 8 dernières sont gardées). */
+async function autoBackup(force) {
+  if (!Native || S.broken || !S.alarms.length) return false;
+  if (!force && Date.now() - (S.settings.lastAutoBackup || 0) < 7 * 86400000) return false;
+  try {
+    const r = await Native.saveToDownloads({ name: `alarmes-auto-${ymd(new Date())}.json`, content: backupContent(), prune: 'alarmes-auto-' });
+    S.settings.lastAutoBackup = S.settings.lastBackup = Date.now();
+    S.settings.lastBackupName = 'Téléchargements/Alarmes/' + (r.name || ''); S.settings.lastBackupUri = r.uri || '';
+    await DB.set('settings', S.settings);
+    logAction('sauvegarde automatique ' + (r.name || ''));
+    return true;
+  } catch (e) { logAction('sauvegarde automatique impossible (' + (e.message || e) + ')'); return false; }
+}
+async function doBackup() {
+  const content = backupContent();
   const name = `alarmes-sauvegarde-${ymd(new Date())}.json`;
   let savedName = name, savedUri = '';
   if (Native) {
@@ -3854,6 +4052,11 @@ async function doRestore(file, mode) {
   const incoming = data.alarms.filter(a => a && a.id && a.schedule);
   const inCalsData = Array.isArray(data.calendars) ? data.calendars
     : data.school && Array.isArray(data.school.days) ? [Object.assign({ id: 'main' }, data.school, { name: 'Mon emploi du temps' })] : [];
+  if (mode === 'replace' && !confirm(`Remplacer tes ${S.alarms.length} alarme(s) par les ${incoming.length} de la sauvegarde du ${data.exportedAt ? fmtShort(new Date(data.exportedAt)) : '?'} ?\n\nLes alarmes actuelles iront dans la corbeille.`)) return;
+  S.settings.restoredAt = Date.now();
+  if (mode === 'replace' && !S.broken) await toTrash(S.alarms, 'Remplacées par une restauration');
+  S.broken = false;
+  if (mode === 'replace') S.alarms = incoming; // avant les calendriers, qui relancent la programmation
   if (inCalsData.length) {
     if (mode === 'replace') S.cals = inCalsData;
     else for (const c of inCalsData) if (c && c.id && Array.isArray(c.days) && !calById(c.id)) S.cals.push(c);
@@ -3870,9 +4073,8 @@ async function doRestore(file, mode) {
     if (n) await saveLibrary();
   }
   if (mode === 'replace') {
-    if (!confirm(`Remplacer tes ${S.alarms.length} alarme(s) par les ${incoming.length} de la sauvegarde du ${(data.exportedAt || '').slice(0, 10)} ?`)) return;
     S.alarms = incoming;
-    if (data.settings) Object.assign(S.settings, data.settings);
+    if (data.settings) Object.assign(S.settings, data.settings, { restoredAt: Date.now() });
     await DB.set('settings', S.settings);
     await saveAlarms();
     toast(`${incoming.length} alarme(s) restaurée(s)`);
@@ -3883,6 +4085,7 @@ async function doRestore(file, mode) {
       if (ids.has(a.id)) { skipped++; continue; }
       S.alarms.push(a); added++;
     }
+    await DB.set('settings', S.settings);
     await saveAlarms();
     toast(`${added} alarme(s) ajoutée(s)${skipped ? `, ${skipped} déjà présente(s)` : ''}`);
   }
@@ -3904,13 +4107,13 @@ async function renderSettings(v) {
         row(st.batteryFree, 'Pas d’économie de batterie', 'Sur realme/ColorOS, évite que l’appli soit endormie', `<button class="btn small" data-open="battery">Régler</button>`) +
         row(st.bgFree !== false, 'Activité en arrière-plan autorisée', 'Si elle est restreinte, la sonnerie peut être bloquée', `<button class="btn small" data-open="app">Régler</button>`)
         : '<p class="note">État indisponible.</p>'}
-      <div class="btns"><button class="btn primary" data-set="test">🔔 Tester une alarme dans 5 s</button></div>
-      <p class="note">${lastSync.count} sonnerie(s) programmée(s) dans Android${lastSync.until ? `, jusqu'au ${fmtShort(lastSync.until)}` : ''}. Le programme est prolongé à chaque ouverture de l'appli : ouvre-la au moins une fois par mois.</p>
+      <div class="btns"><button class="btn primary" data-set="test"><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg>Tester une alarme dans 5 s</button></div>
+      <p class="note">${lastSync.count} sonnerie(s) programmée(s)${lastSync.until ? `, jusqu’au ${fmtShort(lastSync.until)}` : ''}. Android avance tout seul dans ce programme, même si tu n’ouvres pas l’appli.</p>
     </div>
     <h2>Réglages realme / ColorOS à vérifier</h2>
     <div class="card">
-      <div class="row"><div><b>🛡 Garde des alarmes</b><div class="note" style="margin:0">Petite notification permanente « Prochaine : … ». Elle empêche realme d’arrêter l’appli de force (ce qui efface toutes les alarmes). Recommandé.</div></div>
-        <label class="switch"><input type="checkbox" id="setKeep" ${S.settings.keepAlive !== false ? 'checked' : ''}><span></span></label></div>
+      <div class="row"><div><b><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg>Garde des alarmes</b><div class="note" style="margin:0">Petite notification permanente « Prochaine : … ». Elle empêche realme d’arrêter l’appli de force (ce qui efface toutes les alarmes). Recommandé.</div></div>
+        <label class="switch"><input type="checkbox" id="setKeep" aria-label="Garde des alarmes" ${S.settings.keepAlive !== false ? 'checked' : ''}><span></span></label></div>
     </div>
     <div class="card note">
       <div><b>Indispensable pour que les alarmes ne soient pas effacées</b> quand tu balaies l’appli ou la nuit :</div>
@@ -3928,16 +4131,16 @@ async function renderSettings(v) {
     </div>
     <h2>Corbeille</h2>
     <div class="card"><p class="note" style="margin-top:0">Les alarmes supprimées sont gardées 30 jours (${S.trash.length} en ce moment).</p>
-      <div class="btns"><button class="btn small" data-set="trash">🗑 Ouvrir la corbeille</button></div></div>
+      <div class="btns"><button class="btn small" data-set="trash"><svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>Ouvrir la corbeille</button></div></div>
     <h2>Journal des alarmes</h2>
     <div class="card"><p class="note" style="margin-top:0">Chaque étape (programmation, alarme reçue, son lancé, écran affiché, erreurs). Utile si une alarme n’a pas sonné.</p>
-      <div class="btns"><button class="btn small" data-set="journal">📜 Voir le journal</button></div></div>` : `<div class="card"><b>Mode navigateur</b><p class="note">Ici, les alarmes ne sonnent que si la page est ouverte. Installe l'APK Android pour de vraies alarmes, même téléphone verrouillé.</p>
+      <div class="btns"><button class="btn small" data-set="journal"><svg class="i" aria-hidden="true"><use href="#i-list"/></svg>Voir le journal</button></div></div>` : `<div class="card"><b>Mode navigateur</b><p class="note">Ici, les alarmes ne sonnent que si la page est ouverte. Installe l'APK Android pour de vraies alarmes, même téléphone verrouillé.</p>
       ${'Notification' in window && Notification.permission !== 'granted' ? '<div class="btns"><button class="btn small" data-set="webnotif">Autoriser les notifications</button></div>' : ''}</div>`}
 
     <h2>Sonnerie par défaut</h2>
     <div class="card">
-      <div class="attach"><span>🎵</span><div class="t"><b>${esc(soundName(S.settings.sound))}</b><small>utilisé par toutes les alarmes sans son propre</small></div>
-        ${isNative ? '<button class="btn small" data-set="preview">▶</button>' : ''}</div>
+      <div class="attach"><span><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><div class="t"><b>${esc(soundName(S.settings.sound))}</b><small>utilisé par toutes les alarmes sans son propre</small></div>
+        ${isNative ? '<button class="btn small" data-set="preview"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg></button>' : ''}</div>
       ${isNative ? `<div class="btns" style="margin-top:0">
         <button class="btn small" data-set="sysSound">Sons du téléphone</button>
         <button class="btn small" data-set="fileSound">Fichier audio</button>
@@ -3945,16 +4148,16 @@ async function renderSettings(v) {
       </div>` : '<p class="note">Choix du son : dans l’appli Android.</p>'}
       <div class="row">
         <div><label class="f">Durée de sonnerie</label>
-          <select id="setDur">${DUR_CHOICES.map(n => `<option value="${n}" ${Number(S.settings.ringMin) === n ? 'selected' : ''}>${n} min</option>`).join('')}</select></div>
+          <select id="setDur" aria-label="Durée de sonnerie">${DUR_CHOICES.map(n => `<option value="${n}" ${Number(S.settings.ringMin) === n ? 'selected' : ''}>${n} min</option>`).join('')}</select></div>
         <div><label class="f">Répétitions</label>
-          <select id="setRep">${REP_CHOICES.map(n => `<option value="${n}" ${Number(S.settings.repeats) === n ? 'selected' : ''}>${n === 0 ? 'Aucune' : n + ' fois'}</option>`).join('')}</select></div>
+          <select id="setRep" aria-label="Répétitions">${REP_CHOICES.map(n => `<option value="${n}" ${Number(S.settings.repeats) === n ? 'selected' : ''}>${n === 0 ? 'Aucune' : n + ' fois'}</option>`).join('')}</select></div>
       </div>
       ${fadeControlsHTML('setFade', 'setMax', Number(S.settings.fadeSec || 0), S.settings.maxVol ? '1' : '0', 'settings')}
       <p class="note">« Volume progressif » : le son démarre très bas et monte jusqu’au volume d’alarme du téléphone. « Finir au volume max » pousse ce volume au maximum le temps de la sonnerie, puis le remet comme avant.</p>
-      <div class="row" style="margin-top:10px"><div><b>🗣 Annonce vocale</b><div class="note" style="margin:0">Le téléphone dit le titre de l’alarme pendant la sonnerie.</div></div>
-        <label class="switch"><input type="checkbox" id="setSpeak" ${S.settings.speak ? 'checked' : ''}><span></span></label></div>
+      <div class="row" style="margin-top:10px"><div><b><svg class="i" aria-hidden="true"><use href="#i-voice"/></svg>Annonce vocale</b><div class="note" style="margin:0">Le téléphone dit le titre de l’alarme pendant la sonnerie.</div></div>
+        <label class="switch"><input type="checkbox" id="setSpeak" aria-label="Annonce vocale" ${S.settings.speak ? 'checked' : ''}><span></span></label></div>
       <label class="f">Intervalle (snooze et répétitions)</label>
-      <select id="setSnooze">${[5, 10, 15, 20, 30, 60].map(n => `<option value="${n}" ${Number(S.settings.snoozeMin) === n ? 'selected' : ''}>${n} minutes</option>`).join('')}</select>
+      <select id="setSnooze" aria-label="Intervalle">${[5, 10, 15, 20, 30, 60].map(n => `<option value="${n}" ${Number(S.settings.snoozeMin) === n ? 'selected' : ''}>${n} minutes</option>`).join('')}</select>
       <p class="note">Sans réponse, l’alarme sonne pendant la durée choisie, s’arrête, puis resonne après l’intervalle, autant de fois que prévu. Chaque alarme peut avoir ses propres réglages.</p>
     </div>
 
@@ -3966,12 +4169,12 @@ async function renderSettings(v) {
       <p class="note" style="margin-top:0">Jours de travail (ton emploi du temps, celui de ton épouse…). À enregistrer <b>une fois par an</b> : ils servent aux alarmes « Seulement les jours du calendrier ».${schoolEnding() ? ' <b style="color:var(--danger)">' + esc(schoolEnding()) + '</b>' : ''}</p>
       ${S.cals.length ? S.cals.map(c => `<div class="calrow"><div><b>${esc(c.name)}</b><div class="note" style="margin:0">${esc(calSummary(c))}</div></div>
         <div class="btns" style="margin:6px 0 0">
-          <button class="btn small" data-calrep="${c.id}">📥 Remplacer</button>
-          <button class="btn small" data-calren="${c.id}">✏️ Renommer</button>
+          <button class="btn small" data-calrep="${c.id}"><svg class="i" aria-hidden="true"><use href="#i-import"/></svg>Remplacer</button>
+          <button class="btn small" data-calren="${c.id}"><svg class="i" aria-hidden="true"><use href="#i-pen"/></svg>Renommer</button>
           <button class="btn small danger" data-caldel="${c.id}">Retirer</button>
         </div></div>`).join('') : '<p class="note">Aucun calendrier enregistré.</p>'}
       <div class="btns" style="margin-top:10px">
-        <button class="btn small primary" data-set="schooladd">➕ Ajouter un calendrier</button>
+        <button class="btn small primary" data-set="schooladd"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Ajouter un calendrier</button>
       </div>
       <input type="file" id="schoolFile" accept=".xlsx,.xls,.ods,.csv,.ics,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" hidden>
       <p class="note">Toute date présente dans le fichier compte comme jour du calendrier (ex. l’onglet « Séances » du calendrier des classes).</p>
@@ -3979,9 +4182,9 @@ async function renderSettings(v) {
 
     <h2>Mes photos</h2>
     <div class="card">
-      <p class="note" style="margin-top:0">Photos souvent utilisées, proposées dans chaque alarme (bouton 📚). Comprises dans la sauvegarde.</p>
+      <p class="note" style="margin-top:0">Photos souvent utilisées, proposées dans chaque alarme (bouton <svg class="i" aria-hidden="true"><use href="#i-photos"/></svg>). Comprises dans la sauvegarde.</p>
       <div class="photos">
-        ${(S.library || []).map(ph => `<div class="ph"><img src="${ph.data}" alt=""><button class="x" data-libdel="${ph.id}">✕</button></div>`).join('')}
+        ${(S.library || []).map(ph => `<div class="ph"><img src="${ph.data}" alt=""><button class="x" data-libdel="${ph.id}"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button></div>`).join('')}
         <button class="add" data-set="libadd">+</button>
       </div>
       <input type="file" id="libFile" accept="image/*" multiple hidden>
@@ -3996,14 +4199,14 @@ async function renderSettings(v) {
     <h2>Sauvegarde</h2>
     <div class="card">
       <p class="note" style="margin-top:0">${backupStatus()}</p>
-      <div class="btns" style="margin-top:0"><button class="btn primary" data-set="backup">💾 Sauvegarder maintenant</button></div>
-      ${isNative && S.settings.lastBackupUri ? '<div class="btns"><button class="btn small" data-set="sharebackup">☁️ Envoyer la dernière sauvegarde vers Drive</button></div>' : ''}
+      <div class="btns" style="margin-top:0"><button class="btn primary" data-set="backup"><svg class="i" aria-hidden="true"><use href="#i-save"/></svg>Sauvegarder maintenant</button></div>
+      ${isNative && S.settings.lastBackupUri ? '<div class="btns"><button class="btn small" data-set="sharebackup"><svg class="i" aria-hidden="true"><use href="#i-cloud"/></svg>Envoyer la dernière sauvegarde vers Drive</button></div>' : ''}
       <div class="btns">
         <button class="btn small" data-set="restore">Restaurer (remplace tout)</button>
         <button class="btn small" data-set="merge">Ajouter depuis une sauvegarde</button>
       </div>
       <input type="file" id="restoreFile" accept=".json,application/json,text/plain" hidden>
-      <p class="note">Le fichier est enregistré dans Téléchargements › Alarmes. Envoie-le vers Drive (choisis « Drive » dans le menu de partage) pour le retrouver après un changement de téléphone. Photos et réglages compris.</p>
+      <p class="note">Une sauvegarde se fait aussi toute seule chaque semaine (les 8 dernières sont gardées). Les fichiers sont dans Téléchargements › Alarmes. Envoie-le vers Drive (choisis « Drive » dans le menu de partage) pour le retrouver après un changement de téléphone. Photos et réglages compris.</p>
     </div>
 
     <h2>À venir</h2>
@@ -4013,10 +4216,10 @@ async function renderSettings(v) {
       <p class="note" style="margin-top:0">Version installée : ${VERSION}${S.build ? ' (build ' + S.build + ')' : ''}.
         ${S.update ? `<b>Version ${esc(S.update.version)} disponible.</b>` : S.lastUpdateCheck ? 'À jour (vérifié ' + relDay(new Date(S.lastUpdateCheck)) + ' à ' + fmtTime(new Date(S.lastUpdateCheck)) + ').' : ''}</p>
       <div class="btns" style="margin-top:0">
-        ${S.update ? '<button class="btn primary" data-set="doupdate">⬆️ Mettre à jour</button>' : ''}
-        <button class="btn${S.update ? '' : ' primary'}" data-set="checkupdate">Vérifier maintenant</button>
+        ${S.update ? '<button class="btn primary" data-set="doupdate"><svg class="i" aria-hidden="true"><use href="#i-up"/></svg>Mettre à jour</button>' : ''}
+        <button class="btn${S.update ? '' : ' primary'}" data-set="checkupdate">Rechercher une mise à jour</button>
       </div>
-      <p class="note">La vérification se fait toute seule à l’ouverture (au plus toutes les 6 h). La première fois, Android demande d’autoriser Alarmes à installer des applis.</p>
+      <p class="note">La recherche se fait toute seule à l’ouverture et au retour dans l’appli. La mise à jour s’applique sans rien réinstaller et garde tes alarmes.</p>
     </div>` : ''}
     <p class="note" style="text-align:center;margin-top:20px">Alarmes v${VERSION} · ${S.alarms.length} alarme(s)</p>`;
 }
@@ -4057,7 +4260,7 @@ function bindSettings() {
     if (b.dataset.set === 'webnotif') { await Notification.requestPermission(); render(); }
     if (b.dataset.set === 'backup') { await doBackup(); return; }
     if (b.dataset.set === 'sharebackup') { await shareBackup(); return; }
-    if (b.dataset.set === 'checkupdate') { toast('Recherche d’une mise à jour…'); const u = await checkUpdate(true); keepScroll(render); toast(u ? `Version ${u.version} disponible` : 'Tu as la dernière version'); return; }
+    if (b.dataset.set === 'checkupdate') { toast('Recherche d’une mise à jour…'); const u = await checkUpdate(true); updateBanner(); keepScroll(render); if (!S.checkFailed) toast(u ? `Version ${u.version} disponible` : `Tu as la dernière version (${VERSION})`); return; }
     if (b.dataset.set === 'doupdate') { installUpdate(); return; }
     if (b.dataset.set === 'journal') { openJournal(); return; }
     if (b.dataset.set === 'trash') { openTrash(); return; }
@@ -4102,7 +4305,7 @@ function bindSettings() {
     if (e.target.id === 'setKeep') {
       S.settings.keepAlive = e.target.checked; await saveSettings();
       try { await Native.keepAlive({ on: S.settings.keepAlive }); } catch (err) { /* ignore */ }
-      toast(S.settings.keepAlive ? '🛡 Garde activée : notification « Prochaine… » affichée' : 'Garde désactivée', 3500);
+      toast(S.settings.keepAlive ? 'Garde activée : notification « Prochaine… » affichée' : 'Garde désactivée', 3500);
     }
     if (e.target.id === 'setSpeak') { S.settings.speak = e.target.checked; await saveSettings(); toast('Annonce vocale : ' + (S.settings.speak ? 'activée' : 'désactivée')); }
     if (e.target.id === 'setFade') { S.settings.fadeSec = Number(e.target.value); await saveSettings(); toast('Volume progressif : ' + fadeLabel(e.target.value).toLowerCase()); }
@@ -4187,7 +4390,6 @@ function bindMain() {
   });
   v.addEventListener('click', async e => {
     if (suppressClick) { e.preventDefault(); e.stopPropagation(); return; }
-    if (e.target.closest('[data-goupdate]')) { installUpdate(); return; }
     const hb = e.target.closest('[data-health]');
     if (hb) {
       const k = hb.dataset.health;
@@ -4228,7 +4430,7 @@ function bindMain() {
         return;
       }
       if (a) {
-        a.enabled = tg.checked; await saveAlarms();
+        a.enabled = tg.checked; a.updatedAt = Date.now(); await saveAlarms();
         logAction(`${a.enabled ? 'activée' : 'DÉSACTIVÉE'} (interrupteur) ${descA(a)}`);
         const n = a.enabled ? nextOcc(a) : null;
         toast(a.enabled ? (n ? `Activée · ${relDay(n)} ${fmtTime(n)}` : 'Activée (aucune date à venir)') : 'Désactivée');
@@ -4240,7 +4442,7 @@ function bindMain() {
     if (e.target.closest('[data-cmdopen]')) { openCommand(); return; }
     const pz = e.target.closest('[data-pause]');
     if (pz) {
-      if (pz.dataset.pause === 'stop') { delete S.settings.pause; logAction('pause arrêtée'); await saveSettings(); render(); toast('Pause arrêtée : les alarmes sonnent à nouveau'); }
+      if (pz.dataset.pause === 'stop') { stopPause(); logAction('pause arrêtée'); await saveSettings(); render(); toast('Pause arrêtée : les alarmes sonnent à nouveau'); }
       else openPause();
       return;
     }
@@ -4277,11 +4479,31 @@ function fitInsets() {
   document.documentElement.classList.toggle('noinset', padded);
 }
 
+/** La base de l'appli est illisible ou vide alors qu'il y avait des alarmes : on n'efface rien côté Android. */
+function showBroken(err) {
+  S.broken = true; S.alarms = [];
+  if (Native) Native.addLog({ msg: 'ERREUR : base des alarmes illisible (' + (err && err.message || err) + ') · les sonneries déjà confiées à Android sont gardées' }).catch(() => {});
+  $('#fab').hidden = true; $('.tabs').hidden = true;
+  $('#view').innerHTML = `<div class="card banner danger"><b>Tes alarmes n’ont pas pu être lues</b>
+      <div class="note">Rien n’a été effacé : les sonneries déjà programmées dans Android continuent. Réessaie d’abord. Si rien ne change, restaure ta dernière sauvegarde (Téléchargements › Alarmes).</div>
+      <div class="btns"><button class="btn primary" id="brRetry">Réessayer</button><button class="btn" id="brRestore">Restaurer une sauvegarde</button></div>
+      <input type="file" id="brFile" accept=".json,application/json,text/plain" hidden>
+      <p class="note">Détail : ${esc(err && err.message || err)}</p></div>`;
+  $('#brRetry').onclick = () => location.reload();
+  $('#brRestore').onclick = () => $('#brFile').click();
+  $('#brFile').onchange = async e => {
+    if (!e.target.files[0]) return;
+    S.timers = S.timers || []; S.library = S.library || []; S.skip = S.skip || {}; S.trash = S.trash || []; S.cals = Array.isArray(S.cals) ? S.cals : [];
+    try { await doRestore(e.target.files[0], 'replace'); if (!S.broken) location.reload(); } catch (x) { toast('Restauration impossible : ' + (x.message || x), 5000); }
+  };
+}
+
 async function start() {
   fitInsets();
   window.addEventListener('resize', fitInsets);
   window.addEventListener('orientationchange', () => setTimeout(fitInsets, 300));
-  await loadAll();
+  try { await loadAll(); } catch (e) { showBroken(e); return; }
+  keepCount(S.alarms.length);
   bindMain(); bindSheet(); bindImport(); bindSettings(); bindTimers();
   if (!isNative) {
     const b = $('#modeBadge'); b.hidden = false; b.textContent = 'navigateur';
@@ -4293,7 +4515,7 @@ async function start() {
   if ((S.missed && S.missed.length) || S.lost) render();
   try { if (await syncEvents()) { render(); await syncNative(); } } catch (e) { /* ignore */ }
   S.lastUpdateCheck = Number(S.settings.lastUpdateCheck || 0) || null;
-  checkUpdate(false).then(u => { if (u && S.tab === 'list') refreshView(); });
+  if (Native) { setTimeout(() => autoUpdate(true), 4000); setTimeout(() => autoBackup(false), 6000); addEventListener('online', () => autoUpdate(false)); }
   if (Native) {
     try {
       const st = await Native.status();
@@ -4307,6 +4529,7 @@ async function start() {
     Native.addListener('openAlarm', r => handleOpenAlarm(r.alarmId));
     document.addEventListener('visibilitychange', async () => {
       if (document.hidden) return;
+      touched = false; setTimeout(() => autoUpdate(false), 1500);
       try { await checkHealth(); } catch (e) { /* ignore */ }
       try { await syncEvents(); } catch (e) { /* ignore */ }
       await syncNative();
@@ -4319,8 +4542,28 @@ async function start() {
     webTick();
   }
   setInterval(updateToday, 30000);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if ($('#sheet').hidden) render(); });
   // Retour Android : ferme la feuille ouverte au lieu de quitter
-  window.addEventListener('popstate', () => { if (!$('#sheet').hidden) closeSheet(true); });
+  const reopen = () => { try { history.pushState({ sheet: 1 }, ''); } catch (e) { /* ignore */ } };
+  window.addEventListener('popstate', () => {
+    if ($('#sheet').hidden) return;
+    const pk = ['#photoPicker', '#picker'].map(x => $(x)).find(x => x && !x.hidden);
+    if (pk) { pk.hidden = true; reopen(); return; }
+    if (CF) { CF = null; renderEditor(); reopen(); return; }
+    if (ED && !leaveEditor()) { reopen(); return; }
+    $('#sheet').onclick = null;
+    closeSheet(true);
+  });
+  if (Native) try {
+    AppPlugin.addListener('backButton', () => {
+      const q = $('#quick');
+      if (q && !q.hidden) q.hidden = true;
+      else if (!$('#sheet').hidden) history.back();
+      else if (S.selMode) { S.selMode = false; S.sel.clear(); refreshView(); }
+      else if (S.tab !== 'list') go('list');
+      else AppPlugin.minimizeApp();
+    });
+  } catch (e) { /* ancien APK */ }
 }
 
 start();

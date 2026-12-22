@@ -42,8 +42,9 @@ public class AlarmService extends Service {
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock screenLock;
     private Runnable timeout;
-    private int curNid = 0;
-    private String curJson = null;
+    private int curNid = 0; // identifiant de la notification (= première alarme arrivée)
+    /** Alarmes qui sonnent en ce moment : deux alarmes à la même heure s'affichent ensemble. */
+    private final java.util.LinkedHashMap<Integer, JSONObject> group = new java.util.LinkedHashMap<>();
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -58,6 +59,36 @@ public class AlarmService extends Service {
         }
     }
 
+    private static int rank(JSONObject a) {
+        switch (a.optString("levelLabel", "")) {
+            case "Urgent": return 4;
+            case "Important": return 3;
+            case "Info": return 1;
+            default: return 2;
+        }
+    }
+
+    /** Une seule alarme : telle quelle. Plusieurs : résumé + liste « items », la plus urgente en tête. */
+    static JSONObject merge(java.util.Collection<JSONObject> all) {
+        java.util.List<JSONObject> l = new java.util.ArrayList<>(all);
+        if (l.size() == 1) return l.get(0);
+        java.util.Collections.sort(l, (x, y) -> rank(y) - rank(x));
+        JSONObject m = new JSONObject();
+        try {
+            StringBuilder t = new StringBuilder(), b = new StringBuilder();
+            org.json.JSONArray items = new org.json.JSONArray();
+            for (JSONObject a : l) {
+                if (t.length() > 0) t.append(" + ");
+                t.append(a.optString("title", "Alarme"));
+                b.append(b.length() > 0 ? "\n" : "").append("• ").append(a.optString("title", "Alarme"));
+                items.put(a);
+            }
+            m.put("title", t.toString()).put("body", b.toString()).put("color", l.isEmpty() ? "" : l.get(0).optString("color"))
+                .put("mode", "alarm").put("items", items);
+        } catch (Exception ignored) {}
+        return m;
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || intent.getAction() == null) {
@@ -70,18 +101,15 @@ public class AlarmService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
 
         if (ACTION_START.equals(action)) {
-            if (curNid != 0 && curNid != nid) {
-                // Une autre alarme sonnait encore : on l'arrête sans relance.
-                int prev = curNid;
-                AlarmStore.log(this, "Une autre alarme sonnait encore : elle est remplacée par la nouvelle");
-                stopSoundAndVibration();
-                nm.cancel(prev);
-            }
-            curNid = nid;
-            curJson = json;
             JSONObject a = parse(json);
+            boolean together = !group.isEmpty();
+            if (together) AlarmStore.log(this, "Une autre alarme sonne déjà : les deux s'affichent ensemble");
+            else curNid = nid;
+            group.put(nid, a);
+            nid = curNid;
+            final JSONObject shown = merge(group.values());
             AlarmStore.ensureChannels(this);
-            Notification n = AlarmReceiver.buildRingNotification(this, nid, a);
+            Notification n = AlarmReceiver.buildRingNotification(this, nid, shown);
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     startForeground(nid, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
@@ -91,7 +119,9 @@ public class AlarmService extends Service {
             } catch (Exception e) {
                 Log.w(AlarmStore.TAG, "startForeground impossible", e);
                 AlarmStore.log(this, "ERREUR : sonnerie refusée par Android (" + e.getClass().getSimpleName() + ") → notification seule");
-                AlarmReceiver.show(this, nid, a);
+                AlarmReceiver.show(this, nid, shown);
+                stopSoundAndVibration();
+                group.clear();
                 curNid = 0;
                 stopSelf();
                 return START_NOT_STICKY;
@@ -100,25 +130,26 @@ public class AlarmService extends Service {
             acquireWakeLock(minutes * 60000L + 30000L);
             int fadeSec = Math.max(0, Math.min(300, a.optInt("fadeSec", 0)));
             if (a.optBoolean("maxVol", false)) raiseAlarmVolume();
-            boolean otherAudio = false;
-            try {
-                otherAudio = ((AudioManager) getSystemService(Context.AUDIO_SERVICE)).isMusicActive();
-            } catch (Exception ignored) {}
-            requestFocus();
-            startSound(a.optString("soundUri", ""), fadeSec, otherAudio);
-            AlarmStore.log(this, "Sonnerie lancée" + (player == null ? " (ERREUR : aucun son lisible)" : "")
-                + (otherAudio ? " · autre son en cours (mis en pause)" : ""));
-            if (a.optBoolean("speak", false)) startSpeak(a.optString("title", ""));
-            if (fadeSec > 0) {
-                handler.removeCallbacks(vibrateTask);
-                handler.postDelayed(vibrateTask, fadeSec * 500L);
-            } else {
-                startVibration();
+            if (!together) {
+                boolean otherAudio = false;
+                try {
+                    otherAudio = ((AudioManager) getSystemService(Context.AUDIO_SERVICE)).isMusicActive();
+                } catch (Exception ignored) {}
+                requestFocus();
+                startSound(a.optString("soundUri", ""), fadeSec, otherAudio);
+                AlarmStore.log(this, "Sonnerie lancée" + (player == null ? " (ERREUR : aucun son lisible)" : "")
+                    + (otherAudio ? " · autre son en cours (mis en pause)" : ""));
+                if (fadeSec > 0) {
+                    handler.removeCallbacks(vibrateTask);
+                    handler.postDelayed(vibrateTask, fadeSec * 500L);
+                } else {
+                    startVibration();
+                }
             }
+            if (a.optBoolean("speak", false)) startSpeak(shown.optString("title", ""));
             wakeScreen();
             final int fnid = nid;
-            final JSONObject fa = a;
-            handler.postDelayed(() -> openAlarmScreen(fnid, fa), 400);
+            handler.postDelayed(() -> openAlarmScreen(fnid), 400);
             ringingNid = nid;
             if (timeout != null) handler.removeCallbacks(timeout);
             timeout = this::onTimeout;
@@ -129,19 +160,24 @@ public class AlarmService extends Service {
         if (nid == 0) nid = curNid;
 
         if (ACTION_STOP.equals(action)) {
-            AlarmStore.log(this, "Arrêtée");
-            AlarmStore.cancelOne(this, AlarmStore.snoozeNidOf(nid));
-            finishRing();
+            if (group.isEmpty()) AlarmStore.removeSnooze(this, AlarmStore.snoozeNidOf(nid));
+            else {
+                AlarmStore.log(this, group.size() > 1 ? "Arrêtées (" + group.size() + ")" : "Arrêtée");
+                for (int n : group.keySet()) AlarmStore.removeSnooze(this, AlarmStore.snoozeNidOf(n));
+                AlarmReceiver.showCatchUp(this, merge(group.values()));
+            }
             nm.cancel(nid);
+            finishRing();
             return START_NOT_STICKY;
         }
 
         if (ACTION_SNOOZE.equals(action)) {
-            AlarmStore.log(this, "Reportée" + (intent.getIntExtra("minutes", 0) > 0 ? " de " + intent.getIntExtra("minutes", 0) + " min" : ""));
-            String j = json != null ? json : curJson;
-            finishRing();
+            int minutes = intent.getIntExtra("minutes", 0);
+            AlarmStore.log(this, "Reportée" + (minutes > 0 ? " de " + minutes + " min" : ""));
+            JSONObject a = group.isEmpty() ? parse(json) : merge(group.values());
+            AlarmReceiver.snoozeAll(this, nid, a, minutes);
             nm.cancel(nid);
-            AlarmReceiver.snooze(this, nid, j, 0, intent.getIntExtra("minutes", 0));
+            finishRing();
             return START_NOT_STICKY;
         }
 
@@ -151,13 +187,13 @@ public class AlarmService extends Service {
 
     /** Ouvre l'écran plein même si le téléphone est en cours d'utilisation
      *  (possible grâce à l'autorisation « Afficher par-dessus les autres applis »). */
-    private void openAlarmScreen(int nid, JSONObject a) {
-        if (curNid != nid) return;
+    private void openAlarmScreen(int nid) {
+        if (curNid != nid || group.isEmpty()) return;
         try {
             Intent i = new Intent(this, AlarmActivity.class);
             i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_USER_ACTION | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
             i.putExtra("nid", nid);
-            i.putExtra("json", a.toString());
+            i.putExtra("json", merge(group.values()).toString());
             startActivity(i);
         } catch (Exception e) {
             Log.w(AlarmStore.TAG, "Ouverture de l'écran d'alarme refusée", e);
@@ -167,20 +203,20 @@ public class AlarmService extends Service {
 
     /** Personne n'a arrêté l'alarme pendant la durée prévue. */
     private void onTimeout() {
-        int nid = curNid;
-        String json = curJson;
-        JSONObject a = parse(json);
-        int done = a.optInt("ringIndex", 0);
-        int max = Math.max(0, Math.min(5, a.optInt("repeats", 0)));
-        AlarmStore.log(this, "Pas de réponse pendant la durée de sonnerie" + (done < max ? " → nouvelle sonnerie programmée" : ""));
+        java.util.LinkedHashMap<Integer, JSONObject> all = new java.util.LinkedHashMap<>(group);
+        java.util.Map<Integer, Long> again = new java.util.HashMap<>();
+        for (java.util.Map.Entry<Integer, JSONObject> e : all.entrySet()) {
+            JSONObject a = e.getValue();
+            int done = a.optInt("ringIndex", 0), max = Math.max(0, Math.min(5, a.optInt("repeats", 0)));
+            AlarmStore.log(this, "Pas de réponse pendant la durée de sonnerie" + (done < max ? " → nouvelle sonnerie programmée" : ""));
+            if (done < max) again.put(e.getKey(), AlarmReceiver.snooze(this, e.getKey(), a, done + 1, 0));
+        }
         finishRing();
-        if (done < max) {
-            long at = AlarmReceiver.snooze(this, nid, json, done + 1);
-            AlarmReceiver.showInfo(this, nid, a,
-                "Pas de réponse : nouvelle sonnerie à " + AlarmReceiver.hhmm(at) + " (" + (done + 1) + "/" + max + ")",
-                true);
-        } else {
-            AlarmReceiver.showInfo(this, nid, a, "Alarme manquée", false);
+        for (java.util.Map.Entry<Integer, JSONObject> e : all.entrySet()) {
+            Long at = again.get(e.getKey());
+            JSONObject a = e.getValue();
+            AlarmReceiver.showInfo(this, e.getKey(), a, at == null ? "Alarme manquée"
+                : "Pas de réponse : nouvelle sonnerie à " + AlarmReceiver.hhmm(at) + " (" + (a.optInt("ringIndex", 0) + 1) + "/" + Math.min(5, a.optInt("repeats", 0)) + ")", at != null);
         }
     }
 
@@ -192,7 +228,7 @@ public class AlarmService extends Service {
         int nid = curNid;
         ringingNid = 0;
         curNid = 0;
-        curJson = null;
+        group.clear();
         Intent done = new Intent(ACTION_DONE);
         done.setPackage(getPackageName());
         done.putExtra("nid", nid);
@@ -218,12 +254,19 @@ public class AlarmService extends Service {
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
         };
-        for (Uri u : candidates) {
+        for (int i = 0; i <= candidates.length; i++) {
+            // dernier recours : son embarqué, lisible même avant le déverrouillage
+            boolean own = i == candidates.length;
+            Uri u = own ? Uri.parse("android.resource://" + c.getPackageName() + "/" + R.raw.secours) : candidates[i];
             if (u == null) continue;
             MediaPlayer mp = new MediaPlayer();
             try {
                 mp.setAudioAttributes(alarmAttributes());
-                mp.setDataSource(c, u);
+                if (own) {
+                    try (android.content.res.AssetFileDescriptor fd = c.getResources().openRawResourceFd(R.raw.secours)) {
+                        mp.setDataSource(fd.getFileDescriptor(), fd.getStartOffset(), fd.getLength());
+                    }
+                } else mp.setDataSource(c, u);
                 mp.setLooping(loop);
                 mp.prepare();
                 return mp;
@@ -500,6 +543,7 @@ public class AlarmService extends Service {
         stopSoundAndVibration();
         releaseWakeLock();
         ringingNid = 0;
+        group.clear();
         super.onDestroy();
     }
 }

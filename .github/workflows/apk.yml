@@ -3,6 +3,12 @@ name: Construire l'APK
 on:
   push:
     branches: [main]
+    paths: # docs/ seul : voir web.yml (mise à jour sans réinstaller)
+      - 'android/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'capacitor.config.json'
+      - '.github/workflows/apk.yml'
   workflow_dispatch:
 
 permissions:
@@ -70,5 +76,8 @@ jobs:
         with:
           tag_name: v${{ env.APP_VERSION }}-b${{ github.run_number }}
           name: Alarmes ${{ env.APP_VERSION }} (build ${{ github.run_number }})
+          body: |
+            **Avant d'installer : ouvre Alarmes › Réglages › Sauvegarder maintenant.**
+            Installe ensuite ce fichier par-dessus l'appli, sans la désinstaller (désinstaller efface les alarmes).
           files: Alarmes-*.apk
           make_latest: true

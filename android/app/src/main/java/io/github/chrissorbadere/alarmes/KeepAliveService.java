@@ -11,7 +11,6 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import androidx.core.app.NotificationCompat;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -72,18 +71,11 @@ public class KeepAliveService extends Service {
                 nm.createNotificationChannel(ch);
             }
         }
-        JSONArray list = AlarmStore.load(c);
-        JSONObject next = null;
-        long now = System.currentTimeMillis();
-        int n = 0;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject o = list.optJSONObject(i);
-            if (o == null || o.optLong("at") <= now) continue;
-            n++;
-            if (next == null || o.optLong("at") < next.optLong("at")) next = o;
-        }
-        String title = next == null ? "Alarmes actives" : "Prochaine : " + new java.text.SimpleDateFormat("EEE d/MM 'à' HH:mm", java.util.Locale.FRANCE).format(new java.util.Date(next.optLong("at")));
-        String text = next == null ? "Aucune alarme programmée" : next.optString("title", "Alarme") + " · " + n + " programmée" + (n > 1 ? "s" : "");
+        JSONObject plan = AlarmStore.loadPlan(c);
+        java.util.List<Object[]> up = AlarmStore.upcoming(plan);
+        Object[] next = AlarmStore.next(c, up, plan);
+        String title = next == null ? "Alarmes actives" : "Prochaine : " + AlarmStore.hm((Long) next[0]);
+        String text = next == null ? "Aucune alarme programmée" : (String) next[1];
         Intent open = new Intent(c, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pi = PendingIntent.getActivity(c, NID, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new NotificationCompat.Builder(c, CH)

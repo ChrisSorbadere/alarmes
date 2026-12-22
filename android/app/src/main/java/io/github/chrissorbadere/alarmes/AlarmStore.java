@@ -79,19 +79,259 @@ public final class AlarmStore {
     }
 
     static String hm(long t) {
-        return new java.text.SimpleDateFormat("EEE d/MM HH:mm", java.util.Locale.FRANCE).format(new java.util.Date(t));
+        java.util.Calendar a = java.util.Calendar.getInstance(), b = java.util.Calendar.getInstance();
+        b.setTimeInMillis(t);
+        boolean same = a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR);
+        return new java.text.SimpleDateFormat(same ? "EEE d/MM HH:mm" : "EEE d/MM/yyyy HH:mm", java.util.Locale.FRANCE).format(new java.util.Date(t));
     }
 
-    static SharedPreferences prefs(Context c) {
-        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    /** Stockage lisible dès l'allumage, avant la saisie du code (sinon rien ne sonne après un redémarrage nocturne). */
+    static Context early(Context c) {
+        return c.isDeviceProtectedStorage() ? c : c.createDeviceProtectedStorageContext();
     }
 
-    static JSONArray load(Context c) {
-        try {
-            return new JSONArray(prefs(c).getString(KEY_LIST, "[]"));
-        } catch (Exception e) {
-            return new JSONArray();
+    private static boolean moved = false;
+
+    static synchronized SharedPreferences prefs(Context c) {
+        Context d = early(c);
+        if (!moved) {
+            try {
+                android.os.UserManager um = (android.os.UserManager) c.getSystemService(Context.USER_SERVICE);
+                if (um.isUserUnlocked()) {
+                    // versions 1.x : les données étaient dans le stockage ordinaire
+                    d.moveSharedPreferencesFrom(c, PREFS);
+                    moved = true;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Déplacement des données impossible", e);
+            }
         }
+        return d.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    // ---------- Programme complet : { tz, defs: {id: {...}}, occ: [[nid, id, at, "AAAA-MM-JJ", "HH:MM"], ...] } ----------
+    /** Nombre d'alarmes confiées à Android à la fois (il en refuse plus de 500) ; la suite est ajoutée à chaque sonnerie. */
+    static final int WINDOW = 400;
+    static final String KEY_ARMED = "armees";
+    static final String KEY_SNOOZED = "reports";
+
+    private static java.io.File planFile(Context c) {
+        return new java.io.File(early(c).getFilesDir(), "programme.json");
+    }
+
+    static synchronized JSONObject loadPlan(Context c) {
+        java.io.File f = planFile(c);
+        try {
+            if (f.exists()) {
+                byte[] b = new byte[(int) f.length()];
+                try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(f))) {
+                    in.readFully(b);
+                }
+                return new JSONObject(new String(b, java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            log(c, "ERREUR : programme illisible (" + e.getClass().getSimpleName() + ")");
+        }
+        JSONObject plan = new JSONObject();
+        try {
+            JSONObject defs = new JSONObject();
+            JSONArray occ = new JSONArray();
+            // liste laissée par les versions 1.x, en attendant la première ouverture
+            JSONArray old = new JSONArray(prefs(c).getString(KEY_LIST, "[]"));
+            for (int i = 0; i < old.length(); i++) {
+                JSONObject o = old.optJSONObject(i);
+                if (o == null) continue;
+                String id = "v1_" + o.optInt("nid");
+                defs.put(id, o);
+                long at = o.optLong("at");
+                boolean timer = o.optBoolean("timer", false);
+                occ.put(new JSONArray().put(o.optInt("nid")).put(id).put(at)
+                    .put(timer ? "" : fmt("yyyy-MM-dd", at)).put(timer ? "" : fmt("HH:mm", at)));
+            }
+            plan.put("tz", java.util.TimeZone.getDefault().getID()).put("defs", defs).put("occ", occ);
+        } catch (Exception ignored) {}
+        return plan;
+    }
+
+    private static String fmt(String p, long at) {
+        return new java.text.SimpleDateFormat(p, java.util.Locale.ROOT).format(new java.util.Date(at));
+    }
+
+    private static void savePlan(Context c, JSONObject plan) throws Exception {
+        java.io.File f = planFile(c), tmp = new java.io.File(f.getPath() + ".tmp");
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+            out.write(plan.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        if (!tmp.renameTo(f)) throw new java.io.IOException("écriture du programme refusée");
+        prefs(c).edit().remove(KEY_LIST).apply();
+    }
+
+    /** Heure réelle d'une sonnerie : l'heure de l'horloge prime si le téléphone a changé de fuseau. */
+    static long timeOf(JSONArray o, boolean sameZone) {
+        String d = o.optString(3, ""), h = o.optString(4, "");
+        if (sameZone || d.length() != 10 || h.length() != 5) return o.optLong(2);
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        cal.clear();
+        cal.set(Integer.parseInt(d.substring(0, 4)), Integer.parseInt(d.substring(5, 7)) - 1, Integer.parseInt(d.substring(8, 10)),
+            Integer.parseInt(h.substring(0, 2)), Integer.parseInt(h.substring(3, 5)), 0);
+        return cal.getTimeInMillis();
+    }
+
+    /** Sonneries à venir, dans l'ordre : { at, nid, id }. */
+    static java.util.List<Object[]> upcoming(JSONObject plan) {
+        java.util.List<Object[]> l = new java.util.ArrayList<>();
+        JSONArray occ = plan.optJSONArray("occ");
+        if (occ == null) return l;
+        boolean same = java.util.TimeZone.getDefault().getID().equals(plan.optString("tz"));
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < occ.length(); i++) {
+            JSONArray o = occ.optJSONArray(i);
+            if (o == null) continue;
+            long at = timeOf(o, same);
+            if (at > now) l.add(new Object[] { at, o.optInt(0), o.optString(1) });
+        }
+        java.util.Collections.sort(l, (x, y) -> Long.compare((Long) x[0], (Long) y[0]));
+        return l;
+    }
+
+    private static JSONObject item(JSONObject plan, Object[] o) {
+        JSONObject a;
+        try {
+            JSONObject defs = plan.optJSONObject("defs");
+            JSONObject def = defs == null ? null : defs.optJSONObject((String) o[2]);
+            a = def == null ? new JSONObject() : new JSONObject(def.toString());
+            a.put("nid", (int) (Integer) o[1]).put("at", (long) (Long) o[0]).put("ringIndex", 0);
+        } catch (Exception e) {
+            a = new JSONObject();
+        }
+        return a;
+    }
+
+    /**
+     * Confie à Android les prochaines sonneries du programme.
+     * force : tout redonner (redémarrage, changement d'heure, ouverture de l'appli) ; sinon, seulement ce qui manque.
+     * Renvoie { programmées, refusées }.
+     */
+    static synchronized int[] arm(Context c, boolean force) {
+        JSONObject plan = loadPlan(c);
+        java.util.List<Object[]> up = upcoming(plan);
+        JSONObject before;
+        try {
+            before = new JSONObject(prefs(c).getString(KEY_ARMED, "{}"));
+        } catch (Exception e) {
+            before = new JSONObject();
+        }
+        JSONObject after = new JSONObject();
+        int failed = 0;
+        for (int i = 0; i < Math.min(up.size(), WINDOW); i++) {
+            Object[] o = up.get(i);
+            int nid = (Integer) o[1];
+            long at = (Long) o[0];
+            try {
+                if (force || before.optLong(String.valueOf(nid)) != at) {
+                    if (!scheduleOne(c, nid, at, item(plan, o))) failed++;
+                }
+                after.put(String.valueOf(nid), at);
+            } catch (Exception ignored) {}
+        }
+        long now = System.currentTimeMillis();
+        java.util.Iterator<String> it = before.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            // une alarme dont l'heure vient de passer est peut-être en cours de livraison : on n'y touche pas
+            if (!after.has(k) && before.optLong(k) > now) cancelOne(c, Integer.parseInt(k));
+        }
+        prefs(c).edit().putString(KEY_ARMED, after.toString()).apply();
+        if (failed > 0) log(c, "ERREUR : " + failed + " alarme(s) refusée(s) par Android (" + lastScheduleError + ")");
+        return new int[] { up.size() - failed, failed };
+    }
+
+    /** Nouveau programme envoyé par l'interface. alive = alarmes encore actives (les reports des autres sont annulés). */
+    static synchronized int[] setPlan(Context c, JSONObject defs, JSONArray occ, java.util.Set<String> alive) throws Exception {
+        // alarmes confiées par une version 1.x : à retirer avant de les remplacer
+        JSONArray old = new JSONArray(prefs(c).getString(KEY_LIST, "[]"));
+        for (int i = 0; i < old.length(); i++) {
+            JSONObject o = old.optJSONObject(i);
+            if (o != null && o.optLong("at") > System.currentTimeMillis()) cancelOne(c, o.optInt("nid"));
+        }
+        savePlan(c, new JSONObject().put("tz", java.util.TimeZone.getDefault().getID()).put("defs", defs).put("occ", occ));
+        JSONObject sn = snoozes(c);
+        java.util.List<String> gone = new java.util.ArrayList<>();
+        java.util.Iterator<String> it = sn.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            String id = sn.optJSONObject(k) == null ? "" : sn.optJSONObject(k).optString("alarmId", "");
+            if (!id.isEmpty() && !id.startsWith("test_") && !alive.contains(id)) gone.add(k);
+        }
+        for (String k : gone) {
+            log(c, "Report annulé : l'alarme a été supprimée ou désactivée");
+            removeSnooze(c, Integer.parseInt(k));
+        }
+        return arm(c, true);
+    }
+
+    // ---------- Reports en attente (gardés après un redémarrage) ----------
+    static JSONObject snoozes(Context c) {
+        try {
+            return new JSONObject(prefs(c).getString(KEY_SNOOZED, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    static synchronized void addSnooze(Context c, int nid, long at, JSONObject a) {
+        try {
+            prefs(c).edit().putString(KEY_SNOOZED, snoozes(c).put(String.valueOf(nid), a).toString()).commit();
+        } catch (Exception ignored) {}
+        scheduleOne(c, nid, at, a);
+    }
+
+    static synchronized void removeSnooze(Context c, int nid) {
+        cancelOne(c, nid);
+        forgetSnooze(c, nid);
+    }
+
+    static synchronized void forgetSnooze(Context c, int nid) {
+        JSONObject sn = snoozes(c);
+        if (sn.remove(String.valueOf(nid)) != null) prefs(c).edit().putString(KEY_SNOOZED, sn.toString()).commit();
+    }
+
+    /** Après un redémarrage : reprend les reports ; ceux dont l'heure est passée depuis moins d'une heure sonnent tout de suite. */
+    private static int rearmSnoozes(Context c) {
+        JSONObject sn = snoozes(c);
+        long now = System.currentTimeMillis();
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        java.util.Iterator<String> it = sn.keys();
+        while (it.hasNext()) keys.add(it.next());
+        int n = 0;
+        for (String k : keys) {
+            JSONObject a = sn.optJSONObject(k);
+            int nid = Integer.parseInt(k);
+            long at = a == null ? 0 : a.optLong("at");
+            if (at < now - 3600000L) {
+                forgetSnooze(c, nid);
+                continue;
+            }
+            if (scheduleOne(c, nid, Math.max(at, now + 15000L), a)) n++;
+        }
+        return n;
+    }
+
+    /** Prochaine sonnerie, report compris : { at, titre } ou null. */
+    static Object[] next(Context c, java.util.List<Object[]> up, JSONObject plan) {
+        long at = up.isEmpty() ? Long.MAX_VALUE : (Long) up.get(0)[0];
+        String title = up.isEmpty() ? "" : item(plan, up.get(0)).optString("title", "Alarme");
+        JSONObject sn = snoozes(c);
+        java.util.Iterator<String> it = sn.keys();
+        while (it.hasNext()) {
+            JSONObject a = sn.optJSONObject(it.next());
+            if (a != null && a.optLong("at") > System.currentTimeMillis() && a.optLong("at") < at) {
+                at = a.optLong("at");
+                title = a.optString("title", "Alarme") + " (reportée)";
+            }
+        }
+        return at == Long.MAX_VALUE ? null : new Object[] { at, title };
     }
 
     static int snoozeMinutes(Context c) {
@@ -310,50 +550,9 @@ public final class AlarmStore {
         }
     }
 
-    /** Remplace toutes les alarmes programmées par la nouvelle liste. */
-    static int replaceAll(Context c, JSONArray list) {
-        JSONArray old = load(c);
-        for (int i = 0; i < old.length(); i++) {
-            JSONObject o = old.optJSONObject(i);
-            if (o != null) cancelOne(c, o.optInt("nid"));
-        }
-        long now = System.currentTimeMillis();
-        int failed = 0;
-        JSONArray kept = new JSONArray();
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject o = list.optJSONObject(i);
-            if (o == null) continue;
-            long at = o.optLong("at", 0);
-            if (at <= now) continue;
-            // gardée dans la liste même si refusée : elle sera annulée/reprogrammée proprement au prochain passage
-            kept.put(o);
-            if (!scheduleOne(c, o.optInt("nid"), at, o)) failed++;
-        }
-        prefs(c).edit().putString(KEY_LIST, kept.toString()).apply();
-        if (failed > 0) log(c, "ERREUR : " + failed + " alarme(s) refusée(s) par Android (" + lastScheduleError + ")");
-        return kept.length() - failed;
-    }
-
-    static String firstLabel(JSONArray list) {
-        JSONObject best = null;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject o = list.optJSONObject(i);
-            if (o != null && (best == null || o.optLong("at") < best.optLong("at"))) best = o;
-        }
-        return best == null ? "aucune" : hm(best.optLong("at")) + " « " + best.optString("title") + " »";
-    }
-
-    /** Reprogramme après redémarrage ou mise à jour. */
+    /** Reprogramme après redémarrage, mise à jour ou changement d'heure. */
     static int rescheduleStored(Context c) {
-        JSONArray list = load(c);
-        long now = System.currentTimeMillis();
-        int n = 0;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject o = list.optJSONObject(i);
-            if (o == null) continue;
-            long at = o.optLong("at", 0);
-            if (at > now && scheduleOne(c, o.optInt("nid"), at, o)) n++;
-        }
-        return n;
+        int[] r = arm(c, true);
+        return r[0] + rearmSnoozes(c);
     }
 }

@@ -3,11 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1e293b">
+<meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
 <title>Alarmes</title>
 <link rel="stylesheet" href="./style.css">
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M5 3 2.5 5.5M19 3l2.5 2.5"/></symbol><symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></symbol><symbol id="i-hour" viewBox="0 0 24 24"><path d="M6 3h12M6 21h12M7 3c0 5 10 5 10 9s-10 4-10 9M17 3c0 5-10 5-10 9s10 4 10 9"/></symbol><symbol id="i-import" viewBox="0 0 24 24"><path d="M12 3v11m-4-4 4 4 4-4M4 17v3h16v-3"/></symbol><symbol id="i-set" viewBox="0 0 24 24"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></symbol><symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/></symbol><symbol id="i-sel" viewBox="0 0 24 24"><path d="M4 6l1.5 1.5L8 5M4 13l1.5 1.5L8 12M4 20l1.5 1.5L8 19M12 6h8M12 13h8M12 20h8"/></symbol><symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></symbol><symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 15-5 16 0"/></symbol><symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21c-5-6-7-8-7-11a7 7 0 0 1 14 0c0 3-2 5-7 11z"/><circle cx="12" cy="10" r="2.5"/></symbol><symbol id="i-rep" viewBox="0 0 24 24"><path d="M4 11a7 7 0 0 1 13-3l2 2m0-5v5h-5M20 13a7 7 0 0 1-13 3l-2-2m0 5v-5h5"/></symbol><symbol id="i-tel" viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4c0 1-1 2-2 2C10 21 3 14 3 6c0-1 1-2 2-2z"/></symbol><symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></symbol><symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3zM12 10v4M12 17.2v.1"/></symbol><symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V5m-6 6 6-6 6 6"/></symbol><symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6"/></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol><symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l10-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol><symbol id="i-photos" viewBox="0 0 24 24"><rect x="3" y="7" width="14" height="13" rx="2"/><path d="M7 4h14v13M5 17l4-4 3 3 2-2 3 3"/></symbol><symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8.5 15a6 6 0 1 1 7 0c-.5.5-.5 1.5-.5 3h-6c0-1.5 0-2.5-.5-3z"/></symbol><symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><path d="M3 18h18M6 18a6 6 0 0 1 12 0M12 4v4M4.5 9.5l2 2M19.5 9.5l-2 2"/></symbol><symbol id="i-school" viewBox="0 0 24 24"><path d="M3 10l9-5 9 5-9 5zM7 12.5V17c3 2 7 2 10 0v-4.5"/></symbol><symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4M9 2h6"/></symbol><symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4zM10 21h4"/></symbol><symbol id="i-belloff" viewBox="0 0 24 24"><path d="M6 17V11c0-1 .3-2 .7-2.8M9 5.8A6 6 0 0 1 18 11v4M4 19h13M10 21h4M3 3l18 18"/></symbol><symbol id="i-msg" viewBox="0 0 24 24"><path d="M4 5h16v11H10l-4 4v-4H4z"/></symbol><symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></symbol><symbol id="i-buoy" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="M5.6 5.6l4 4M18.4 5.6l-4 4M5.6 18.4l4-4M18.4 18.4l-4-4"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z"/></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M5 6h14M5 12h14M5 18h9"/></symbol><symbol id="i-voice" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6L8 10zM16 9c1.5 2 1.5 4 0 6M18.5 6.5c3 3.5 3 7.5 0 11"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol><symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 19a4 4 0 0 1-.5-8A6 6 0 0 1 18 10a4.5 4.5 0 0 1 0 9zM12 17v-6m-2.5 2.5L12 11l2.5 2.5"/></symbol><symbol id="i-skip" viewBox="0 0 24 24"><path d="M5 5l9 7-9 7zM18 5v14"/></symbol><symbol id="i-undo" viewBox="0 0 24 24"><path d="M5 9h9a5 5 0 0 1 0 10H8M9 5L5 9l4 4"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V4H4v13h4"/></symbol></svg>
 <header class="topbar">
   <h1 id="viewTitle">Alarmes</h1>
   <span id="modeBadge" class="badge" hidden></span>
@@ -18,16 +20,16 @@
 <button id="fab" class="fab" aria-label="Nouvelle alarme">+</button>
 
 <nav class="tabs">
-  <button data-tab="list" class="active"><span class="ico">⏰</span>Alarmes</button>
-  <button data-tab="calendar"><span class="ico">📅</span>Calendrier</button>
-  <button data-tab="timer"><span class="ico">⏳</span>Minuteur</button>
-  <button data-tab="import"><span class="ico">📥</span>Importer</button>
-  <button data-tab="settings"><span class="ico">⚙️</span>Réglages</button>
+  <button data-tab="list" class="active"><svg class="i" aria-hidden="true"><use href="#i-clock"/></svg>Alarmes</button>
+  <button data-tab="calendar"><svg class="i" aria-hidden="true"><use href="#i-cal"/></svg>Calendrier</button>
+  <button data-tab="timer"><svg class="i" aria-hidden="true"><use href="#i-hour"/></svg>Minuteur</button>
+  <button data-tab="import"><svg class="i" aria-hidden="true"><use href="#i-import"/></svg>Importer</button>
+  <button data-tab="settings"><svg class="i" aria-hidden="true"><use href="#i-set"/></svg>Réglages</button>
 </nav>
 
 <div id="sheet" class="sheet" hidden></div>
 <div id="ring" class="ring" hidden></div>
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
 
 <script src="./lib/capacitor.js"></script>
 <script src="./lib/xlsx.full.min.js"></script>

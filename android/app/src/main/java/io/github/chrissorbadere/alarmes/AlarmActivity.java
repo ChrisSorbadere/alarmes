@@ -64,14 +64,19 @@ public class AlarmActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        regular = font(R.font.archivo_regular);
+        semi = font(R.font.archivo_semibold);
+        extra = font(R.font.archivo_extrabold);
         load(getIntent());
         build();
+        tick.run();
         ContextCompat.registerReceiver(this, doneReceiver, new IntentFilter(AlarmService.ACTION_DONE), ContextCompat.RECEIVER_NOT_EXPORTED);
         registered = true;
     }
 
     @Override
     protected void onDestroy() {
+        ticker.removeCallbacks(tick);
         if (registered) {
             try {
                 unregisterReceiver(doneReceiver);
@@ -97,24 +102,89 @@ public class AlarmActivity extends Activity {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
-    private static boolean isLight(int c) {
-        double l = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0;
-        return l > 0.62;
+    // ---------- Couleurs : le contraste est toujours d'au moins 4,5:1 ----------
+    private static final int NIGHT_BG = Color.parseColor("#121212");
+    private static final int NIGHT_INK = Color.parseColor("#f3f2ee");
+    private static final int DAY_INK = Color.parseColor("#141414");
+
+    /** Assombrit (fond sous un texte blanc) ou éclaircit (accent sur fond de nuit) jusqu'à être lisible. */
+    static int readable(int c, int against, boolean darken) {
+        for (int i = 0; i < 24 && androidx.core.graphics.ColorUtils.calculateContrast(c, against) < 4.6; i++)
+            c = androidx.core.graphics.ColorUtils.blendARGB(c, darken ? Color.BLACK : Color.WHITE, 0.08f);
+        return c;
     }
 
-    private Button button(String label, int bg, int fg) {
+    /** De 21 h à 8 h : écran sombre, pour ne pas éblouir. */
+    static boolean isNight(int hour) {
+        return hour >= 21 || hour < 8;
+    }
+
+    private Typeface font(int id) {
+        try {
+            Typeface t = androidx.core.content.res.ResourcesCompat.getFont(this, id);
+            if (t != null) return t;
+        } catch (Exception ignored) {}
+        return Typeface.DEFAULT;
+    }
+
+    private Typeface regular, semi, extra;
+    private TextView clock, day;
+    private final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            Date now = new Date();
+            if (clock != null) clock.setText(new SimpleDateFormat("HH:mm", Locale.FRANCE).format(now));
+            if (day != null) {
+                String d = new SimpleDateFormat("EEEE d MMMM", Locale.FRANCE).format(now);
+                day.setText(d.substring(0, 1).toUpperCase(Locale.FRANCE) + d.substring(1));
+            }
+            ticker.postDelayed(this, 1000L);
+        }
+    };
+
+    private TextView text(String t, float size, Typeface f, int color) {
+        TextView v = new TextView(this);
+        v.setText(t);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_DIP, size);
+        v.setTypeface(f);
+        v.setTextColor(color);
+        return v;
+    }
+
+    /** Bouton plein (bg opaque) ou à contour (stroke > 0). */
+    private Button button(String label, int bg, int fg, float stroke) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        b.setTypeface(semi);
         b.setTextColor(fg);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        b.setStateListAnimator(null);
         GradientDrawable d = new GradientDrawable();
         d.setColor(bg);
-        d.setCornerRadius(dp(16));
-        b.setBackground(d);
-        b.setPadding(dp(10), dp(12), dp(10), dp(12));
+        d.setCornerRadius(dp(6));
+        if (stroke > 0) d.setStroke(dp(stroke), fg);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.argb(60, 128, 128, 128)), d, null));
+        b.setPadding(dp(10), dp(8), dp(10), dp(8));
+        b.setGravity(Gravity.CENTER);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        return b;
+    }
+
+    private Button iconButton(String label, int icon, int fg) {
+        Button b = button(label, Color.TRANSPARENT, fg, 1.5f);
+        android.graphics.drawable.Drawable d = ContextCompat.getDrawable(this, icon);
+        if (d != null) {
+            d = d.mutate();
+            d.setTint(fg);
+            d.setBounds(0, 0, dp(22), dp(22));
+            b.setCompoundDrawables(d, null, null, null);
+            b.setCompoundDrawablePadding(dp(8));
+        }
         return b;
     }
 
@@ -155,19 +225,23 @@ public class AlarmActivity extends Activity {
     }
 
     private void build() {
-        int color = AlarmReceiver.parseColor(data.optString("color", "#2563eb"));
+        org.json.JSONArray items = data.optJSONArray("items");
+        int count = items == null ? 1 : items.length();
+        int color = AlarmReceiver.parseColor(data.optString("color", "#1c7a46"));
         String alarmId = data.optString("alarmId", "");
-        int photoCount = data.optInt("photoCount", 0);
+        boolean night = isNight(java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY));
 
-        // Fond : première photo floutée si elle existe, sinon la couleur de l'alarme
+        // Fond : première photo floutée si elle existe ; sinon la couleur d'urgence le jour, sombre la nuit
         Bitmap bgBm = null;
-        if (photoCount > 0 && !alarmId.isEmpty()) bgBm = loadPhoto(photoFile(this, alarmId, 0), 64);
+        if (count == 1 && data.optInt("photoCount", 0) > 0 && !alarmId.isEmpty()) bgBm = loadPhoto(photoFile(this, alarmId, 0), 64);
         boolean photoBg = bgBm != null;
-        int fg = photoBg ? Color.WHITE : (isLight(color) ? Color.parseColor("#111111") : Color.WHITE);
-        int soft = photoBg ? Color.argb(56, 255, 255, 255) : (isLight(color) ? Color.argb(40, 0, 0, 0) : Color.argb(50, 255, 255, 255));
+        boolean dark = photoBg || night;
+        int bgColor = photoBg ? Color.BLACK : night ? NIGHT_BG : readable(color, Color.WHITE, true);
+        int fg = dark ? NIGHT_INK : Color.WHITE;
+        int accent = readable(color, NIGHT_BG, false);
 
         FrameLayout frame = new FrameLayout(this);
-        frame.setBackgroundColor(photoBg ? Color.BLACK : color);
+        frame.setBackgroundColor(bgColor);
         if (photoBg) {
             ImageView bg = new ImageView(this);
             bg.setImageBitmap(bgBm);
@@ -179,8 +253,7 @@ public class AlarmActivity extends Activity {
             }
             frame.addView(bg, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             View scrim = new View(this);
-            scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[] { Color.argb(120, 0, 0, 0), Color.argb(175, 0, 0, 0), Color.argb(225, 0, 0, 0) }));
+            scrim.setBackgroundColor(Color.argb(200, 12, 12, 12));
             frame.addView(scrim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
@@ -197,65 +270,121 @@ public class AlarmActivity extends Activity {
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
         outer.addView(bottom, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        root.setPadding(dp(22), dp(28), dp(22), dp(8));
-        bottom.setPadding(dp(22), 0, dp(22), dp(16));
+        root.setPadding(dp(22), dp(28), dp(22), dp(12));
+        bottom.setPadding(dp(22), dp(6), dp(22), dp(16));
         outer.setOnApplyWindowInsetsListener((v, insets) -> {
-            root.setPadding(dp(22), dp(20) + insets.getSystemWindowInsetTop(), dp(22), dp(8));
-            bottom.setPadding(dp(22), 0, dp(22), dp(12) + insets.getSystemWindowInsetBottom());
+            root.setPadding(dp(22), dp(20) + insets.getSystemWindowInsetTop(), dp(22), dp(12));
+            bottom.setPadding(dp(22), dp(6), dp(22), dp(12) + insets.getSystemWindowInsetBottom());
             return insets;
         });
         // taille limitée : les grands caractères du téléphone ne doivent pas pousser les boutons hors de l'écran
         float fs = Math.min(1.15f, getResources().getConfiguration().fontScale);
 
-        Date nowD = new Date();
-        TextView time = new TextView(this);
-        time.setText(new SimpleDateFormat("HH:mm", Locale.FRANCE).format(nowD));
-        time.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 68);
-        time.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        time.setTextColor(fg);
-        time.setGravity(Gravity.CENTER_HORIZONTAL);
-        time.setIncludeFontPadding(false);
-        root.addView(time);
-
-        TextView day = new TextView(this);
-        day.setText(new SimpleDateFormat("EEEE d MMMM", Locale.FRANCE).format(nowD));
-        day.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15 * fs);
-        day.setTextColor(fg);
-        day.setAlpha(0.8f);
-        day.setGravity(Gravity.CENTER_HORIZONTAL);
+        clock = text("", count > 1 ? 72 : 100, extra, fg);
+        clock.setLetterSpacing(-0.05f);
+        clock.setIncludeFontPadding(false);
+        clock.setFontFeatureSettings("tnum");
+        clock.setSingleLine(true);
+        if (Build.VERSION.SDK_INT >= 26) clock.setAutoSizeTextTypeUniformWithConfiguration(48, count > 1 ? 72 : 100, 2, TypedValue.COMPLEX_UNIT_DIP);
+        root.addView(clock, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(count > 1 ? 80 : 108)));
+        day = text("", 17 * fs, regular, fg);
         root.addView(day);
+        ticker.removeCallbacks(tick);
+        tick.run();
 
-        String tag = data.optString("levelLabel", "");
-        if (!tag.isEmpty()) {
-            TextView lvl = new TextView(this);
-            lvl.setText(tag.toUpperCase(Locale.FRANCE));
-            lvl.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
-            lvl.setLetterSpacing(0.15f);
-            lvl.setTypeface(Typeface.DEFAULT_BOLD);
-            GradientDrawable pill = new GradientDrawable();
-            pill.setCornerRadius(dp(99));
-            pill.setColor(photoBg ? color : soft);
-            lvl.setBackground(pill);
-            lvl.setTextColor(photoBg ? (isLight(color) ? Color.parseColor("#111111") : Color.WHITE) : fg);
-            lvl.setPadding(dp(12), dp(4), dp(12), dp(4));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.gravity = Gravity.CENTER_HORIZONTAL;
-            lp.setMargins(0, dp(12), 0, 0);
-            root.addView(lvl, lp);
+        if (count > 1) {
+            TextView both = text(count + " alarmes en même temps", 17 * fs, semi, fg);
+            both.setPadding(0, dp(8), 0, 0);
+            root.addView(both);
         }
+        for (int i = 0; i < count; i++) addItem(root, items == null ? data : items.optJSONObject(i), fg, dark, fs, count > 1);
 
-        TextView title = new TextView(this);
-        title.setText(data.optString("title", "Alarme"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 26 * fs);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(fg);
-        title.setGravity(Gravity.CENTER_HORIZONTAL);
+        // Reporter : durée au choix
+        TextView later = text(count > 1 ? "Tout reporter de" : "Reporter de", 14 * fs, regular, fg);
+        later.setPadding(0, dp(6), 0, dp(6));
+        bottom.addView(later);
+        java.util.TreeSet<Integer> choices = new java.util.TreeSet<>(java.util.Arrays.asList(5, 10, 30, 60));
+        int def = AlarmStore.snoozeMinutes(this);
+        choices.add(def);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        int k = 0;
+        for (int min : choices) {
+            Button sb = button(min >= 60 ? (min / 60) + " h" + (min % 60 > 0 ? " " + (min % 60) : "") : min + " min", Color.TRANSPARENT, fg, min == def ? 3f : 1.5f);
+            if (Build.VERSION.SDK_INT >= 26) sb.setAutoSizeTextTypeUniformWithConfiguration(11, 17, 1, TypedValue.COMPLEX_UNIT_DIP);
+            if (min == def) sb.setTypeface(extra);
+            sb.setPadding(dp(3), dp(10), dp(3), dp(10));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(58), 1f);
+            if (k++ > 0) lp.setMargins(dp(8), 0, 0, 0);
+            final int fmin = min;
+            sb.setOnClickListener(v -> {
+                sendToService(AlarmService.ACTION_SNOOZE, fmin);
+                finish();
+            });
+            row.addView(sb, lp);
+        }
+        bottom.addView(row);
+
+        Button stop = button(count > 1 ? "Tout arrêter" : "Arrêter", dark ? accent : Color.WHITE, DAY_INK, 0);
+        stop.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 26);
+        stop.setTypeface(extra);
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76));
+        stopLp.setMargins(0, dp(12), 0, 0);
+        bottom.addView(stop, stopLp);
+        stop.setOnClickListener(v -> {
+            sendToService(AlarmService.ACTION_STOP, 0);
+            finish();
+        });
+
+        TextView details = text("Voir les détails dans l’appli", 14.5f * fs, regular, fg);
+        details.setGravity(Gravity.CENTER);
+        details.setMinHeight(dp(44));
+        bottom.addView(details);
+        details.setOnClickListener(v -> {
+            Intent i = new Intent(this, MainActivity.class);
+            i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            if (!alarmId.isEmpty()) i.putExtra("openAlarm", alarmId);
+            stopAndLaunch(i);
+        });
+
+        setContentView(frame);
+    }
+
+    /** Une alarme : urgence, titre, description, photos, appel et itinéraire. */
+    private void addItem(LinearLayout root, JSONObject a, int fg, boolean dark, float fs, boolean several) {
+        if (a == null) return;
+        String alarmId = a.optString("alarmId", "");
+        int photoCount = a.optInt("photoCount", 0);
+        int tint = dark ? readable(AlarmReceiver.parseColor(a.optString("color", "#1c7a46")), NIGHT_BG, false) : fg;
+
+        String tag = a.optString("levelLabel", "");
+        LinearLayout lv = new LinearLayout(this);
+        lv.setOrientation(LinearLayout.VERTICAL);
+        View bar = new View(this);
+        bar.setBackgroundColor(tint);
+        lv.addView(bar, new LinearLayout.LayoutParams(tag.isEmpty() ? dp(40) : LinearLayout.LayoutParams.MATCH_PARENT, dp(4)));
+        if (!tag.isEmpty()) {
+            TextView t = text(tag, 16, extra, tint);
+            t.setPadding(0, dp(5), 0, 0);
+            lv.addView(t);
+        }
+        LinearLayout.LayoutParams lvp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lvp.setMargins(0, dp(16), 0, 0);
+        root.addView(lv, lvp);
+
+        TextView title = text(a.optString("title", "Alarme"), (several ? 23 : 30) * fs, extra, fg);
         title.setMaxLines(3);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        title.setPadding(0, dp(12), 0, dp(14));
+        title.setPadding(0, dp(8), 0, dp(6));
         root.addView(title);
 
-        // Photos jointes
+        String body = a.optString("body", "");
+        if (!body.isEmpty()) {
+            TextView b = text(body, (several ? 17 : 19) * fs, regular, fg);
+            b.setLineSpacing(0, 1.2f);
+            root.addView(b);
+        }
+
         if (photoCount > 0 && !alarmId.isEmpty()) {
             HorizontalScrollView hs = new HorizontalScrollView(this);
             hs.setHorizontalScrollBarEnabled(false);
@@ -272,134 +401,48 @@ public class AlarmActivity extends Activity {
                 iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 iv.setClipToOutline(true);
                 GradientDrawable bg = new GradientDrawable();
-                bg.setCornerRadius(dp(18));
-                bg.setColor(soft);
+                bg.setCornerRadius(dp(6));
+                bg.setColor(Color.DKGRAY);
                 iv.setBackground(bg);
                 int w = photoCount == 1 ? ViewGroup.LayoutParams.MATCH_PARENT : (int) (h * Math.max(0.6, Math.min(1.6, bm.getWidth() / (double) bm.getHeight())));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
                 if (shown > 0) lp.setMargins(dp(8), 0, 0, 0);
+                iv.setContentDescription("Photo jointe, toucher pour agrandir");
                 iv.setOnClickListener(v -> showPhotoFull(f));
                 strip.addView(iv, lp);
                 shown++;
             }
             if (shown > 0) {
                 LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, h);
-                sp.setMargins(0, 0, 0, dp(12));
-                if (photoCount == 1) {
-                    root.addView(strip, sp);
-                } else {
+                sp.setMargins(0, dp(14), 0, 0);
+                if (photoCount == 1) root.addView(strip, sp);
+                else {
                     hs.addView(strip);
                     root.addView(hs, sp);
                 }
             }
         }
 
-        // Description, lisible de loin
-        String txt = data.optString("body", "");
-        if (!txt.isEmpty()) {
-            GradientDrawable box = new GradientDrawable();
-            box.setColor(soft);
-            box.setCornerRadius(dp(18));
-            TextView body = new TextView(this);
-            body.setBackground(box);
-            body.setText(txt);
-            body.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19 * fs);
-            body.setLineSpacing(0, 1.25f);
-            body.setTextColor(fg);
-            body.setPadding(dp(18), dp(14), dp(18), dp(14));
-            root.addView(body, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        String phone = a.optString("contactPhone", ""), cname = a.optString("contactName", "");
+        String navUrl = a.optString("placeNavUrl", ""), plabel = a.optString("placeLabel", "");
+        if (phone.isEmpty() && navUrl.isEmpty()) return;
+        boolean both = !phone.isEmpty() && !navUrl.isEmpty();
+        LinearLayout extraRow = new LinearLayout(this);
+        extraRow.setOrientation(LinearLayout.HORIZONTAL);
+        extraRow.setPadding(0, dp(14), 0, 0);
+        if (!phone.isEmpty()) {
+            Button call = iconButton("Appeler" + (cname.isEmpty() || both ? "" : " " + cname), R.drawable.ic_tel, fg);
+            call.setOnClickListener(v -> stopAndLaunch(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + phone.replaceAll("[^0-9+]", "")))));
+            extraRow.addView(call, new LinearLayout.LayoutParams(0, dp(52), 1f));
         }
-
-        // Contact et lieu
-        String phone = data.optString("contactPhone", "");
-        String cname = data.optString("contactName", "");
-        String navUrl = data.optString("placeNavUrl", "");
-        String plabel = data.optString("placeLabel", "");
-        if (!phone.isEmpty() || !navUrl.isEmpty()) {
-            LinearLayout extra = new LinearLayout(this);
-            extra.setOrientation(LinearLayout.HORIZONTAL);
-            extra.setPadding(0, dp(12), 0, 0);
-            boolean both = !phone.isEmpty() && !navUrl.isEmpty();
-            if (!phone.isEmpty()) {
-                Button call = button("📞 Appeler" + (cname.isEmpty() || both ? "" : " " + cname), soft, fg);
-                call.setOnClickListener(v -> stopAndLaunch(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + phone.replaceAll("[^0-9+]", "")))));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-                if (both) lp.setMargins(0, 0, dp(6), 0);
-                extra.addView(call, lp);
-            }
-            if (!navUrl.isEmpty()) {
-                Button go = button("📍 Itinéraire" + (plabel.isEmpty() || both ? "" : " · " + plabel), soft, fg);
-                go.setOnClickListener(v -> stopAndLaunch(new Intent(Intent.ACTION_VIEW, Uri.parse(navUrl))));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-                if (both) lp.setMargins(dp(6), 0, 0, 0);
-                extra.addView(go, lp);
-            }
-            root.addView(extra);
+        if (!navUrl.isEmpty()) {
+            Button go = iconButton("Itinéraire" + (plabel.isEmpty() || both ? "" : " · " + plabel), R.drawable.ic_lieu, fg);
+            go.setOnClickListener(v -> stopAndLaunch(new Intent(Intent.ACTION_VIEW, Uri.parse(navUrl))));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
+            if (both) lp.setMargins(dp(10), 0, 0, 0);
+            extraRow.addView(go, lp);
         }
-
-        // Reporter : durée au choix
-        TextView later = new TextView(this);
-        later.setText("Reporter de");
-        later.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13 * fs);
-        later.setTextColor(fg);
-        later.setAlpha(0.8f);
-        later.setPadding(dp(4), dp(10), 0, dp(6));
-        bottom.addView(later);
-
-        java.util.TreeSet<Integer> choices = new java.util.TreeSet<>(java.util.Arrays.asList(5, 10, 30, 60));
-        int def = AlarmStore.snoozeMinutes(this);
-        choices.add(def);
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        int k = 0;
-        for (int min : choices) {
-            Button sb = button(min >= 60 ? (min / 60) + " h" + (min % 60 > 0 ? " " + (min % 60) : "") : min + " min", soft, fg);
-            sb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
-            if (Build.VERSION.SDK_INT >= 26) sb.setAutoSizeTextTypeUniformWithConfiguration(10, 16, 1, TypedValue.COMPLEX_UNIT_DIP);
-            if (min == def) sb.setTypeface(Typeface.DEFAULT_BOLD);
-            sb.setPadding(dp(2), dp(12), dp(2), dp(12));
-            sb.setMinHeight(dp(52));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (k++ > 0) lp.setMargins(dp(8), 0, 0, 0);
-            final int fmin = min;
-            sb.setOnClickListener(v -> {
-                sendToService(AlarmService.ACTION_SNOOZE, fmin);
-                finish();
-            });
-            row.addView(sb, lp);
-        }
-        bottom.addView(row);
-
-        int btnBg = photoBg ? Color.WHITE : (isLight(color) ? Color.parseColor("#111111") : Color.WHITE);
-        int btnFg = photoBg ? Color.parseColor("#111111") : (isLight(color) ? Color.WHITE : Color.parseColor("#111111"));
-        Button stop = button("Arrêter", btnBg, btnFg);
-        stop.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
-        stop.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76));
-        stopLp.setMargins(0, dp(12), 0, 0);
-        bottom.addView(stop, stopLp);
-
-        TextView details = new TextView(this);
-        details.setText("Voir les détails dans l'appli ›");
-        details.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14 * fs);
-        details.setTextColor(fg);
-        details.setAlpha(0.85f);
-        details.setGravity(Gravity.CENTER_HORIZONTAL);
-        details.setPadding(0, dp(12), 0, dp(2));
-        bottom.addView(details);
-
-        stop.setOnClickListener(v -> {
-            sendToService(AlarmService.ACTION_STOP, 0);
-            finish();
-        });
-        details.setOnClickListener(v -> {
-            Intent i = new Intent(this, MainActivity.class);
-            i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            if (!alarmId.isEmpty()) i.putExtra("openAlarm", alarmId);
-            stopAndLaunch(i);
-        });
-
-        setContentView(frame);
+        root.addView(extraRow);
     }
 
     private void sendToService(String action) {
@@ -415,7 +458,7 @@ public class AlarmActivity extends Activity {
         } catch (Exception e) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             nm.cancel(nid);
-            if (AlarmService.ACTION_SNOOZE.equals(action)) AlarmReceiver.snooze(this, nid, json, 0, minutes);
+            if (AlarmService.ACTION_SNOOZE.equals(action)) AlarmReceiver.snoozeAll(this, nid, data, minutes);
         }
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(nid);

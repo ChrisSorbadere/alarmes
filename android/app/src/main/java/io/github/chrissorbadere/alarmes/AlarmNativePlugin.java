@@ -83,23 +83,29 @@ public class AlarmNativePlugin extends Plugin {
         call.resolve(r);
     }
 
+    /** Programme complet (environ 400 jours) : Android reçoit les prochaines sonneries, la suite est ajoutée au fil de l'eau. */
     @PluginMethod
-    public void setAll(PluginCall call) {
-        JSArray arr = call.getArray("alarms", new JSArray());
-        Integer snooze = call.getInt("snoozeMin", 10);
+    public void setPlan(PluginCall call) {
         Context c = getContext();
+        Integer snooze = call.getInt("snoozeMin", 10);
         AlarmStore.prefs(c).edit().putInt(AlarmStore.KEY_SNOOZE, snooze == null ? 10 : snooze).apply();
-        int n;
+        int[] n;
         try {
-            n = AlarmStore.replaceAll(c, new JSONArray(arr.toString()));
+            Set<String> alive = new HashSet<>();
+            JSArray al = call.getArray("alive", new JSArray());
+            for (int i = 0; i < al.length(); i++) alive.add(al.getString(i));
+            n = AlarmStore.setPlan(c, call.getObject("defs", new JSObject()), call.getArray("occ", new JSArray()), alive);
         } catch (Exception e) {
             call.reject("Programmation impossible : " + e.getMessage());
             return;
         }
-        AlarmStore.log(c, "Programmation : " + n + " alarme(s) · prochaine " + AlarmStore.firstLabel(AlarmStore.load(c)));
+        JSONObject plan = AlarmStore.loadPlan(c);
+        Object[] next = AlarmStore.next(c, AlarmStore.upcoming(plan), plan);
+        AlarmStore.log(c, "Programmation : " + n[0] + " alarme(s) · prochaine " + (next == null ? "aucune" : AlarmStore.hm((Long) next[0]) + " « " + next[1] + " »"));
         KeepAliveService.start(c, null);
         JSObject r = new JSObject();
-        r.put("scheduled", n);
+        r.put("scheduled", n[0]);
+        r.put("failed", n[1]);
         call.resolve(r);
     }
 
@@ -112,7 +118,7 @@ public class AlarmNativePlugin extends Plugin {
         r.put("log", p.getString(AlarmStore.KEY_LOG, "[]"));
         r.put("fired", p.getString(AlarmStore.KEY_FIRED, "{}"));
         r.put("since", p.getLong(AlarmStore.KEY_SINCE, 0));
-        r.put("stored", AlarmStore.load(c).length());
+        r.put("stored", AlarmStore.upcoming(AlarmStore.loadPlan(c)).size());
         long nextAt = 0;
         boolean ours = false;
         try {
@@ -217,7 +223,7 @@ public class AlarmNativePlugin extends Plugin {
             battery = pm.isIgnoringBatteryOptimizations(c.getPackageName());
         }
         r.put("batteryFree", battery);
-        r.put("scheduled", AlarmStore.load(c).length());
+        r.put("scheduled", AlarmStore.upcoming(AlarmStore.loadPlan(c)).size());
         r.put("overlay", Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(c));
         r.put("bgFree", !AlarmStore.bgRestricted(c));
         call.resolve(r);
@@ -701,6 +707,8 @@ public class AlarmNativePlugin extends Plugin {
             try (Cursor cur = getContext().getContentResolver().query(uri, new String[] { MediaStore.MediaColumns.DISPLAY_NAME }, null, null, null)) {
                 if (cur != null && cur.moveToFirst() && cur.getString(0) != null) finalName = cur.getString(0);
             } catch (Exception ignored) {}
+            String prefix = call.getString("prune", "");
+            if (prefix != null && !prefix.isEmpty()) pruneDownloads(prefix, 8);
             JSObject r = new JSObject();
             r.put("uri", uri.toString());
             r.put("name", finalName);
@@ -709,6 +717,19 @@ public class AlarmNativePlugin extends Plugin {
         } catch (Exception e) {
             call.reject("Enregistrement impossible : " + e.getMessage());
         }
+    }
+
+    /** Sauvegardes automatiques : ne garde que les plus récentes (l'appli ne voit que ses propres fichiers). */
+    private void pruneDownloads(String prefix, int keep) {
+        if (Build.VERSION.SDK_INT < 29) return;
+        try (Cursor cur = getContext().getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            new String[] { MediaStore.MediaColumns._ID }, MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?", new String[] { prefix + "%" },
+            MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
+            int i = 0;
+            while (cur != null && cur.moveToNext()) {
+                if (i++ >= keep) getContext().getContentResolver().delete(ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cur.getLong(0)), null, null);
+            }
+        } catch (Exception ignored) {}
     }
 
     /** Ouvre le menu de partage Android (Drive, Gmail, WhatsApp…) pour un fichier. */

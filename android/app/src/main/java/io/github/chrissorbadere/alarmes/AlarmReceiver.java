@@ -27,7 +27,7 @@ public class AlarmReceiver extends BroadcastReceiver {
 
         if (AlarmStore.ACTION_STOP.equals(action)) {
             nm.cancel(nid);
-            AlarmStore.cancelOne(c, AlarmStore.snoozeNidOf(nid));
+            AlarmStore.removeSnooze(c, AlarmStore.snoozeNidOf(nid));
             if (AlarmService.ringingNid == nid && nid != 0) {
                 Intent s = new Intent(c, AlarmService.class).setAction(AlarmService.ACTION_STOP).putExtra("nid", nid);
                 try {
@@ -39,7 +39,8 @@ public class AlarmReceiver extends BroadcastReceiver {
         if (AlarmStore.ACTION_SNOOZE.equals(action)) {
             AlarmStore.log(c, "Reportée (depuis la notification)");
             nm.cancel(nid);
-            snooze(c, nid, intent.getStringExtra("json"), 0);
+            snoozeAll(c, nid, AlarmService.parse(intent.getStringExtra("json")), 0);
+            KeepAliveService.start(c, null);
             return;
         }
         if (AlarmStore.ACTION_FIRE.equals(action)) {
@@ -51,12 +52,15 @@ public class AlarmReceiver extends BroadcastReceiver {
             String json = intent.getStringExtra("json");
             JSONObject a = AlarmService.parse(json);
             AlarmStore.markFired(c, nid);
+            AlarmStore.forgetSnooze(c, nid);
             long at = a.optLong("at", 0);
             long late = at > 0 ? (System.currentTimeMillis() - at) / 1000 : 0;
             AlarmStore.log(c, "Reçue : « " + a.optString("title", "Alarme") + " »" + (at > 0 ? " prévue " + AlarmStore.hm(at) + (late > 60 ? " (retard " + late / 60 + " min)" : "") : ""));
             boolean ring = !"notif".equals(a.optString("mode", "alarm"));
             if (!ring) {
                 show(c, nid, a);
+                AlarmStore.arm(c, false);
+                KeepAliveService.start(c, null);
                 return;
             }
             if (AlarmStore.bgRestricted(c)) AlarmStore.log(c, "ATTENTION : l'appli est en « arrière-plan restreint », la sonnerie peut être bloquée");
@@ -71,6 +75,8 @@ public class AlarmReceiver extends BroadcastReceiver {
                 AlarmStore.log(c, "ERREUR : service de sonnerie refusé par Android (" + e.getClass().getSimpleName() + ") → notification seule");
                 show(c, nid, a);
             }
+            // une sonnerie de passée : on confie la suivante du programme à Android
+            AlarmStore.arm(c, false);
         }
     }
 
@@ -79,12 +85,8 @@ public class AlarmReceiver extends BroadcastReceiver {
     }
 
     /** Reprogramme l'alarme dans « snooze » minutes. Renvoie l'heure prévue. */
-    static long snooze(Context c, int nid, String json, int ringIndex) {
-        return snooze(c, nid, json, ringIndex, 0);
-    }
-
-    static long snooze(Context c, int nid, String json, int ringIndex, int minutes) {
-        JSONObject a = AlarmService.parse(json);
+    static long snooze(Context c, int nid, JSONObject src, int ringIndex, int minutes) {
+        JSONObject a = AlarmService.parse(src.toString());
         int snoozeNid = AlarmStore.snoozeNidOf(nid);
         int min = minutes > 0 ? Math.min(minutes, 720) : AlarmStore.snoozeMinutes(c);
         long at = System.currentTimeMillis() + min * 60000L;
@@ -94,8 +96,44 @@ public class AlarmReceiver extends BroadcastReceiver {
             a.put("snoozed", true);
             a.put("ringIndex", ringIndex);
         } catch (Exception ignored) {}
-        AlarmStore.scheduleOne(c, snoozeNid, at, a);
+        AlarmStore.addSnooze(c, snoozeNid, at, a);
         return at;
+    }
+
+    /** Reporte une alarme, ou toutes celles qui sonnaient ensemble. */
+    static void snoozeAll(Context c, int nid, JSONObject a, int minutes) {
+        org.json.JSONArray items = a.optJSONArray("items");
+        if (items == null) {
+            snooze(c, a.optInt("nid", nid), a, 0, minutes);
+            return;
+        }
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject o = items.optJSONObject(i);
+            if (o != null) snooze(c, o.optInt("nid"), o, 0, minutes);
+        }
+    }
+
+    static final int NID_CATCH_UP = 1777777778;
+
+    /** Pendant une minute après « Arrêter » : de quoi se rattraper si on l'a touché à moitié endormi. */
+    static void showCatchUp(Context c, JSONObject a) {
+        AlarmStore.ensureChannels(c);
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationCompat.Builder b = new NotificationCompat.Builder(c, AlarmStore.CH_SOFT)
+            .setSmallIcon(R.drawable.ic_stat_alarm)
+            .setContentTitle("Arrêtée : " + a.optString("title", "Alarme"))
+            .setContentText("Touchée par erreur ? Tu as une minute.")
+            .setColor(parseColor(a.optString("color", "#d6311c")))
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(60000L)
+            .setContentIntent(AlarmStore.openAppPending(c, NID_CATCH_UP, null))
+            .addAction(0, "Reporter de " + AlarmStore.snoozeMinutes(c) + " min", receiverAction(c, NID_CATCH_UP, AlarmStore.ACTION_SNOOZE, a.toString()));
+        try {
+            nm.notify(NID_CATCH_UP, b.build());
+        } catch (SecurityException ignored) {}
     }
 
     static int parseColor(String s) {
@@ -147,7 +185,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             .setAutoCancel(false)
             .setSilent(true)
             .addAction(0, "Ouvrir", fullPi)
-            .addAction(0, "Snooze " + AlarmStore.snoozeMinutes(c) + " min", serviceAction(c, nid, AlarmService.ACTION_SNOOZE, json))
+            .addAction(0, "Reporter " + AlarmStore.snoozeMinutes(c) + " min", serviceAction(c, nid, AlarmService.ACTION_SNOOZE, json))
             .addAction(0, "Arrêter", serviceAction(c, nid, AlarmService.ACTION_STOP, null))
             .setDeleteIntent(serviceAction(c, nid, AlarmService.ACTION_STOP, null));
         String alarmId = a.optString("alarmId", "");
@@ -211,7 +249,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(AlarmStore.openAppPending(c, nid, alarmId))
-            .addAction(0, "Snooze " + AlarmStore.snoozeMinutes(c) + " min", receiverAction(c, nid, AlarmStore.ACTION_SNOOZE, json))
+            .addAction(0, "Reporter " + AlarmStore.snoozeMinutes(c) + " min", receiverAction(c, nid, AlarmStore.ACTION_SNOOZE, json))
             .addAction(0, "Arrêter", receiverAction(c, nid, AlarmStore.ACTION_STOP, null))
             .setAutoCancel(!ring)
             .setOngoing(ring);
